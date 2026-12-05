@@ -101,9 +101,25 @@ impl FigurePlot<'_> {
                         });
                     }
                 });
-                let height =
-                    ((ui.available_height() - ui.spacing().item_spacing.y) / 2.0).max(120.0);
-                self.pair(ui, view, result, 0..result.outputs.len(), None, height);
+                let available = (ui.available_height() - ui.spacing().item_spacing.y) / 2.0;
+                let scroll = available < 120.0 && !view.exporting;
+                let mut draw = |ui: &mut Ui| {
+                    self.pair(
+                        ui,
+                        view,
+                        result,
+                        0..result.outputs.len(),
+                        None,
+                        available.max(120.0),
+                    );
+                };
+                if scroll {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bode_overlay")
+                        .show(ui, draw);
+                } else {
+                    draw(ui);
+                }
             }
         });
     }
@@ -259,7 +275,8 @@ impl FigurePlot<'_> {
                 .link_cursor(group, [true, false])
                 .show_x(true)
                 .show_y(false)
-                .allow_scroll([true, false])
+                // In Grid the surrounding scroll area owns trackpad scrolling. Drag to pan a plot.
+                .allow_scroll([row.is_none(), false])
                 .x_axis_label(x_label)
                 .y_axis_label(y_label)
                 .show_grid(grid.map_or([false, false], |g| [g.x, g.y]))
@@ -297,8 +314,11 @@ impl FigurePlot<'_> {
                     let mut label = format!("{x_label} = {}", num(frequency));
                     // Read the drawn line at the cursor's frequency, using the same log-space
                     // interpolation as the segments on screen.
-                    let upper = result.frequency.partition_point(|&f| f < frequency).max(1);
-                    if (first_x..=last_x).contains(&position.x) && upper < result.frequency.len() {
+                    if (first_x..=last_x).contains(&position.x) {
+                        let upper = result
+                            .frequency
+                            .partition_point(|&f| f.log10() < position.x)
+                            .max(1);
                         let lo = result.frequency[upper - 1].log10();
                         let hi = result.frequency[upper].log10();
                         let t = (position.x - lo) / (hi - lo);
@@ -331,20 +351,14 @@ impl FigurePlot<'_> {
                 .clone()
                 .map(|i| {
                     let name = &result.outputs[i];
-                    let (color, width, style) = self.style(ui, name, i);
+                    let style = self.style(ui, name, i);
                     let points: Vec<_> = result
                         .frequency
                         .iter()
                         .zip(&self.values(result, phase)[i])
                         .map(|(&x, &y)| [x.log10(), self.plot_y(y, phase)])
-                        .filter(|p| p[0].is_finite() && p[1].is_finite())
                         .collect();
-                    Line::new(name, points)
-                        .color(color)
-                        .width(width)
-                        .style(style)
-                        .allow_band(false)
-                        .allow_hover(false)
+                    (name, style, points)
                 })
                 .collect::<Vec<_>>();
             let plotted = plot.show(ui, |plot| {
@@ -356,15 +370,33 @@ impl FigurePlot<'_> {
                 if let Some([lo, hi]) = initial_y {
                     plot.set_plot_bounds_y(lo..=hi);
                 }
-                for line in lines {
-                    plot.line(line);
+                for (name, (color, width, style), points) in lines {
+                    // Zero gain has undefined phase and no finite dB or log magnitude.
+                    // Keep those samples as gaps so the chart agrees with the exported table.
+                    for (segment, points) in points.split(|p| !p[1].is_finite()).enumerate() {
+                        if !points.is_empty() {
+                            plot.line(
+                                Line::new(name, points.to_vec())
+                                    .id((name, segment))
+                                    .color(color)
+                                    .width(width)
+                                    .style(style)
+                                    .allow_band(false)
+                                    .allow_hover(false),
+                            );
+                        }
+                    }
                 }
             });
             draw_plot_axes(ui, plotted.transform.frame());
             if !view.exporting {
                 let bounds = plotted.transform.bounds();
                 let y = [bounds.min()[1], bounds.max()[1]];
-                view.x = Some([bounds.min()[0], bounds.max()[0]]);
+                let x = [bounds.min()[0], bounds.max()[0]];
+                if view.x != Some(x) {
+                    view.x = Some(x);
+                    ui.ctx().request_repaint();
+                }
                 if let Some((row, home)) = row {
                     let next = if plotted.response.double_clicked() {
                         home[index]
@@ -401,7 +433,7 @@ impl FigurePlot<'_> {
             )
         };
         let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(rect),
             ..Default::default()
         };
@@ -410,23 +442,25 @@ impl FigurePlot<'_> {
             ..view.clone()
         };
         let (palette, _) = plot_palette(&context);
-        let mut bounds = rect;
-        let draw = |ui: &mut Ui| {
-            let response = egui::Frame::NONE
+        let mut draw = |ui: &mut Ui, bounds: &mut Rect| {
+            *bounds = egui::Frame::NONE
                 .fill(palette.card)
                 .inner_margin(8.0)
                 .show(ui, |ui| self.show(ui, &mut export_view))
-                .response;
-            bounds = response.rect.intersect(rect);
+                .response
+                .rect;
         };
-        // The first pass measures grid columns and axis gutters; the second uses those measurements.
-        let mut draw = draw;
+        // Measure grid columns, axis gutters, and any legend that exceeds the initial canvas.
+        let mut bounds = rect;
         context
-            .run_ui(input.clone(), &mut draw)
+            .run_ui(input.clone(), |ui| draw(ui, &mut bounds))
             .textures_delta
             .clear();
-        let mut output = context.run_ui(input, draw);
+        let canvas = rect.union(bounds.expand(8.0));
+        input.screen_rect = Some(canvas);
+        let mut output = context.run_ui(input, |ui| draw(ui, &mut bounds));
         output.textures_delta.clear();
+        let bounds = bounds.intersect(canvas);
         match format {
             "pdf" => Ok(crate::pdf::from_shapes(&output.shapes, bounds)),
             _ => png::from_shapes(&output.shapes, bounds),
@@ -492,6 +526,63 @@ mod tests {
             layout,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn hovering_at_the_lag_corner_shows_frequency_and_phase() {
+        let figure = lag(Layout::Overlay);
+        let plot = FigurePlot {
+            figure: &figure,
+            linear: false,
+            project: None,
+        };
+        let context = Context::default();
+        let mut view = View::default();
+        let phase_id = view.group().with(("k0", None::<usize>, true));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 600.0))),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            context
+                .run_ui(input.clone(), |ui| plot.show(ui, &mut view))
+                .textures_delta
+                .clear();
+        }
+        let transform = PlotMemory::load(&context, phase_id).unwrap().transform();
+        let cursor =
+            transform.position_from_point(&egui_plot::PlotPoint::new(0.3_f64.log10(), -45.0));
+        let mut moved = input.clone();
+        moved.events.push(Event::PointerMoved(cursor));
+        context
+            .run_ui(moved, |ui| plot.show(ui, &mut view))
+            .textures_delta
+            .clear();
+        let mut output = context.run_ui(input, |ui| plot.show(ui, &mut view));
+        output.textures_delta.clear();
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains("Phase (degrees) =") => {
+                    Some(&text.galley.job.text)
+                }
+                _ => None,
+            })
+            .expect("hover tooltip");
+        let value = |line: usize| -> f64 {
+            text.lines()
+                .nth(line)
+                .unwrap()
+                .rsplit_once(" = ")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap()
+        };
+        assert!(text.starts_with("S1\n"));
+        assert!((value(1) - 0.3).abs() < 0.001, "{text}");
+        assert!((value(2) + 45.0).abs() < 0.1, "{text}");
     }
 
     #[test]

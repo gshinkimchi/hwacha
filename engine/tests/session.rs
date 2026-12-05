@@ -26,9 +26,11 @@ const LAG: &str = "J0: $X -> S1; k0*X\nJ1: S1 -> ; k1*S1\nX = 2; k0 = 0.5; k1 = 
 fn bode_first_order_lag() {
     let mut s = Session::new();
     let request = BodeRequest { input: "k0".into(), outputs: vec!["S1".into(), "J1".into()],
-                                fmin: 0.003, fmax: 30.0, points: 5, ..Default::default() };
+                                points: 5, ..Default::default() };
     let r = s.bode(Some(LAG), &request).unwrap();
     assert_eq!(r.unstable, 0);
+    assert!((r.frequency[0] - 0.003).abs() < 1e-12);
+    assert!((r.frequency[4] - 30.0).abs() < 1e-12);
     assert!((r.frequency[2] - 0.3).abs() < 1e-12);
     assert!((r.magnitude_db[0][0] - r.magnitude_db[0][2] - 3.0103).abs() < 0.001);
     assert!((r.phase[0][2] + 45.0).abs() < 1e-8);
@@ -47,10 +49,16 @@ fn bode_first_order_lag() {
 
 #[test]
 fn bode_rejects_invalid_output() {
-    let err = Session::new().bode(Some(LAG), &BodeRequest {
+    let mut session = Session::new();
+    let err = session.bode(Some(LAG), &BodeRequest {
         input: "k0".into(), outputs: vec!["X".into()], ..Default::default()
     }).unwrap_err();
     assert!(err.to_string().contains("'X' is not a floating species or reaction"));
+    let model = format!("{LAG}\nspecies S2; S2' = k0 - S2; S2 = 1");
+    let err = session.bode(Some(&model), &BodeRequest {
+        input: "k0".into(), outputs: vec!["S2".into()], ..Default::default()
+    }).unwrap_err();
+    assert!(err.to_string().contains("'S2' is defined by a rate rule"), "{err}");
 }
 
 #[test]
@@ -67,12 +75,16 @@ fn bode_mass_spring_resonance() {
 
 #[test]
 fn bode_zero_response_round_trips_through_json() {
-    let r = Session::new().bode(Some(LAG), &BodeRequest {
+    let mut r = Session::new().bode(Some(LAG), &BodeRequest {
         input: "k1".into(), outputs: vec!["J0".into()], ..Default::default()
     }).unwrap();
+    r.magnitude[0][1] = f64::INFINITY;
+    r.magnitude_db[0][1] = f64::INFINITY;
     let parsed: BodeResult = serde_json::from_value(serde_json::to_value(r).unwrap()).unwrap();
     assert_eq!(parsed.magnitude_db[0][0], f64::NEG_INFINITY);
     assert!(parsed.phase[0][0].is_nan());
+    assert_eq!(parsed.magnitude[0][1], f64::INFINITY);
+    assert_eq!(parsed.magnitude_db[0][1], f64::INFINITY);
 }
 
 #[test]

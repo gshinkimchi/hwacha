@@ -122,33 +122,52 @@ pub struct BodeResult {
     pub outputs: Vec<String>,
     pub frequency: Vec<f64>,
     pub hz: bool,
+    #[serde(with = "bode_matrix")]
     pub magnitude: Vec<Vec<f64>>,
-    #[serde(serialize_with = "serialize_bode_matrix", deserialize_with = "deserialize_bode_db")]
+    #[serde(with = "bode_matrix")]
     pub magnitude_db: Vec<Vec<f64>>,
-    #[serde(serialize_with = "serialize_bode_matrix", deserialize_with = "deserialize_bode_phase")]
+    #[serde(with = "bode_matrix")]
     pub phase: Vec<Vec<f64>>,
     pub unstable: usize,
 }
 
-// JSON represents the -infinity dB and undefined phase of a zero response as null.
-fn serialize_bode_matrix<S: serde::Serializer>(m: &[Vec<f64>], s: S) -> Result<S::Ok, S::Error> {
-    let nullable: Vec<Vec<_>> = m.iter().map(|row| {
-        row.iter().map(|&v| v.is_finite().then_some(v)).collect()
-    }).collect();
-    nullable.serialize(s)
-}
+// JSON has no number literals for infinite gain or undefined phase. Preserve them as strings.
+mod bode_matrix {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-fn deserialize_bode_db<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
-    deserialize_bode_matrix(d, f64::NEG_INFINITY)
-}
+    #[derive(Deserialize, Serialize)]
+    #[serde(untagged)]
+    enum Value {
+        Number(f64),
+        Special(Special),
+    }
 
-fn deserialize_bode_phase<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
-    deserialize_bode_matrix(d, f64::NAN)
-}
+    #[derive(Deserialize, Serialize)]
+    enum Special {
+        NaN,
+        #[serde(rename = "-Infinity")]
+        NegativeInfinity,
+        Infinity,
+    }
 
-fn deserialize_bode_matrix<'de, D: serde::Deserializer<'de>>(d: D, missing: f64) -> Result<Vec<Vec<f64>>, D::Error> {
-    Ok(Vec::<Vec<Option<f64>>>::deserialize(d)?.into_iter()
-        .map(|row| row.into_iter().map(|v| v.unwrap_or(missing)).collect()).collect())
+    pub(super) fn serialize<S: Serializer>(matrix: &[Vec<f64>], serializer: S) -> Result<S::Ok, S::Error> {
+        let values: Vec<Vec<_>> = matrix.iter().map(|row| row.iter().map(|&value| match value {
+            f64::NEG_INFINITY => Value::Special(Special::NegativeInfinity),
+            f64::INFINITY => Value::Special(Special::Infinity),
+            v if v.is_nan() => Value::Special(Special::NaN),
+            v => Value::Number(v),
+        }).collect()).collect();
+        values.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Vec<f64>>, D::Error> {
+        Ok(Vec::<Vec<Value>>::deserialize(deserializer)?.into_iter().map(|row| row.into_iter().map(|value| match value {
+            Value::Special(Special::NegativeInfinity) => f64::NEG_INFINITY,
+            Value::Special(Special::Infinity) => f64::INFINITY,
+            Value::Special(Special::NaN) => f64::NAN,
+            Value::Number(v) => v,
+        }).collect()).collect())
+    }
 }
 
 /// The steady-state solver and its relative tolerance (roadrunner's names; the tolerance applies to nleq1/nleq2,
@@ -411,6 +430,10 @@ impl Session {
         self.reset()?;
         self.apply(&p.variable_values, &None)?;
         let rr = self.model(None)?;
+        let rate_rules = rr.rate_rule_ids();
+        if let Some(output) = p.outputs.iter().find(|name| rate_rules.contains(name)) {
+            return Err(Error::value(format!("Bode plot: '{output}' is defined by a rate rule")));
+        }
         p.solver.apply(rr)?;
         let b = rr.bode(&p.input, &p.outputs, p.fmin, p.fmax, p.points, p.hz).map_err(Error::value)?;
         if !b.frequency.iter().all(|f| f.is_finite() && *f > 0.0)

@@ -53,6 +53,7 @@ impl Workspace for Interaction {
     fn tab_label(&self) -> &str { "Analyze" }
 
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+        self.bode.refresh_model(ctx);
         let mut index = self.method as usize;
         ui.add(SegmentedControl::new(&mut index, Method::ALL.map(Method::label)).fill().id_salt("analyze_method"));
         self.method = Method::ALL[index];

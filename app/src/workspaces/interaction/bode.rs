@@ -99,12 +99,9 @@ impl Settings {
         if let Some(inputs) = &mut self.grid_inputs {
             inputs.retain(|name| choices.inputs.contains(name));
         }
-        // None means the user has not chosen outputs yet. An empty checked list is a real selection.
         if let Some(outputs) = &mut self.outputs {
             outputs
                 .retain(|name| choices.species.contains(name) || choices.reactions.contains(name));
-        } else if !choices.species.is_empty() {
-            self.outputs = Some(choices.species.clone());
         }
     }
 
@@ -136,7 +133,7 @@ impl Settings {
             Layout::Overlay => vec![self.input.clone()],
             Layout::Grid => self.grid_inputs.clone().unwrap_or_default(),
         };
-        let outputs = self.outputs.clone().unwrap_or_default();
+        let outputs = self.outputs.as_ref().unwrap_or(&choices.species);
         if inputs.is_empty() || outputs.is_empty() {
             return Err("Choose at least one input and one output.");
         }
@@ -154,7 +151,7 @@ impl Settings {
         Ok((
             inputs,
             BodeRequest {
-                outputs,
+                outputs: outputs.clone(),
                 fmin,
                 fmax,
                 points,
@@ -183,14 +180,27 @@ pub(super) struct BodePanel {
 }
 
 impl BodePanel {
-    pub(super) fn controls(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
-        if self.source != ctx.antimony() {
+    pub(super) fn refresh_model(&mut self, ctx: &AppCtx) {
+        let source_changed = self.source != ctx.antimony();
+        if source_changed {
             self.source = ctx.antimony().to_string();
+        }
+        if source_changed || ctx.model_info.is_none() {
             self.choices = None;
             self.job = None;
             self.figure = None;
             self.error = None;
         }
+        if let Some(info) = ctx.model_info {
+            self.choices.get_or_insert_with(|| {
+                let choices = Choices::from_model(info);
+                self.settings.refresh(&choices);
+                choices
+            });
+        }
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         if let Some(result) = self.job.as_mut().and_then(Job::take) {
             self.job = None;
             match result {
@@ -202,15 +212,10 @@ impl BodePanel {
                 Err(error) => self.error = Some(error),
             }
         }
-        let Some(info) = ctx.model_info else {
+        let Some(choices) = &self.choices else {
             ui.label("Load a valid model to choose inputs and outputs.");
             return;
         };
-        let choices = self.choices.get_or_insert_with(|| {
-            let choices = Choices::from_model(info);
-            self.settings.refresh(&choices);
-            choices
-        });
         let settings = &mut self.settings;
         let mut layout = usize::from(settings.layout == Layout::Grid);
         ui.add(
@@ -253,12 +258,16 @@ impl BodePanel {
             }
         }
         section(ui, "Outputs");
-        let mut empty = vec![];
-        let selected = settings.outputs.as_mut().unwrap_or(&mut empty);
+        // Follow the model's floating species until the user explicitly chooses outputs.
+        let mut defaults = choices.species.clone();
+        let selected = settings.outputs.as_mut().unwrap_or(&mut defaults);
         choices_scroll(ui, "bode_outputs", |ui| {
             group(ui, "Floating Species", &choices.species, selected);
             group(ui, "Reaction Rates", &choices.reactions, selected);
         });
+        if settings.outputs.is_none() && defaults != choices.species {
+            settings.outputs = Some(defaults);
+        }
 
         section(ui, "Frequency range");
         ui.add(Checkbox::new(&mut settings.automatic, "Automatic"));
@@ -350,15 +359,14 @@ impl BodePanel {
                 .show(ui, |_| {});
         }
         let Some(figure) = &self.figure else {
-            let message = self
-                .choices
-                .as_ref()
-                .and_then(Choices::unavailable)
-                .unwrap_or(if self.job.is_some() {
+            let message = match &self.choices {
+                None => "Load a valid model to compute a frequency response.",
+                Some(choices) => choices.unavailable().unwrap_or(if self.job.is_some() {
                     "Computing frequency response…"
                 } else {
                     "Press Compute in the control panel."
-                });
+                }),
+            };
             ui.label(message);
             return;
         };
@@ -504,6 +512,9 @@ fn compute(
     mut request: BodeRequest,
     layout: Layout,
 ) -> Result<Figure, Error> {
+    if inputs.is_empty() {
+        return Err(Error::value("Choose at least one input."));
+    }
     // These solves each move the model to steady state. Use a private session so that the app's
     // model and any time course continued from its current state are left alone.
     let mut session = Session::new();

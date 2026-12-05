@@ -133,6 +133,15 @@ fn analyze_retains_results_and_persists_settings() {
     h.get_by_label("J1").click();
     h.get_by_label("Hz").click();
     h.get_by_label("|H|").click();
+    h.get_by_label("Automatic").click();
+    h.run_steps(2);
+    for (label, value) in [("From", "0.02"), ("To", "200"), ("Points", "400")] {
+        h.get_by_label(label).click();
+        h.step();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label(label).type_text(value);
+        h.step();
+    }
     h.run_steps(3);
     let id = h.state_mut().project_mut().unwrap().id.clone();
     h.state_mut().close_project();
@@ -153,20 +162,41 @@ fn analyze_retains_results_and_persists_settings() {
     assert!(h.query_by_label("from k0").is_some() && h.query_by_label("from k1").is_some());
     h.get_by_label("Copy table").click();
     h.step();
-    let command = h
+    let table = h
         .output()
         .platform_output
         .commands
         .iter()
         .find_map(|c| match c {
-            egui::OutputCommand::CopyText(t) => t.lines().next(),
+            egui::OutputCommand::CopyText(t) => Some(t),
             _ => None,
         })
         .unwrap();
     assert_eq!(
-        command,
+        table.lines().next().unwrap(),
         "frequency (Hz)\t|H| S1 <- k0\tphase S1 <- k0\t|H| J1 <- k0\tphase J1 <- k0\t|H| S1 <- k1\tphase S1 <- k1\t|H| J1 <- k1\tphase J1 <- k1"
     );
+    assert_eq!(table.lines().count(), 401);
+    let first_frequency: f64 = table
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let last_frequency: f64 = table
+        .lines()
+        .last()
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((first_frequency - 0.02).abs() < 1e-12);
+    assert!((last_frequency - 200.0).abs() < 1e-12);
 }
 
 #[test]
@@ -191,4 +221,12 @@ fn analyze_warns_on_unstable_and_unavailable_models() {
         assert!(h.query_by_label("Copy table").is_none());
         assert!(h.get_by_label("Compute").accesskit_node().is_disabled());
     }
+
+    // After replacing the model, untouched output defaults follow the new floating species.
+    h.state_mut().set_editor_text(&LAG.replace("S1", "S2"));
+    wait(&mut h, "eligible outputs for the new model", |h| {
+        h.query_by_label("S2").is_some()
+    });
+    assert!(!h.get_by_label("Compute").accesskit_node().is_disabled());
+    assert!(h.query_by_label("S1").is_none());
 }
