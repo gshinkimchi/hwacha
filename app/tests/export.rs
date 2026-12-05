@@ -207,6 +207,22 @@ fn copy_png_puts_an_image_on_the_clipboard() {
     example(&mut h, Task::TimeCourse);
     h.state_mut().0.show_tab(Tab::Plot);
     h.run_steps(3);
+    check_copy_png(&mut h);
+
+    h.state_mut().0.show_tab(Tab::Plot3d);
+    h.run_steps(3);
+    check_copy_png(&mut h);
+
+    h.state_mut().0.run_task(Task::Steady);
+    settle(&mut h);
+    h.state_mut().0.show_tab(Tab::Steady);
+    h.run_steps(3);
+    h.query_all_by_label("3D").last().unwrap().click();
+    h.run_steps(4);
+    check_copy_png(&mut h);
+}
+
+fn check_copy_png(h: &mut Harness<'_, St>) {
     h.get_by_label("Copy PNG").click();
     let mut copied = None;
     for _ in 0..4 {

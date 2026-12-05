@@ -141,8 +141,9 @@ pub fn tab(ui: &mut egui::Ui, src: Source) -> Option<Shown> {
         for (label, k) in [("Export PNG", "png"), ("Export PDF", "pdf")] {
             if ui.add(egui::Button::new(label).min_size(vec2(0.0, H))).clicked() { export = Some(k); }
         }
-        let button = if copy_feedback.visible(ui) { "✓ Copied" } else { "Copy PNG" };
-        if ui.add(egui::Button::new(button).min_size(vec2(0.0, H))).clicked() { export = Some("copy"); }
+        let copied = copy_feedback.visible(ui);
+        let (label, name) = if copied { ("✓ Copied", "Copied") } else { ("Copy PNG", "Copy PNG") };
+        if ui.add(egui::Button::new(label).min_size(vec2(0.0, H))).accessible_name(name).clicked() { export = Some("copy"); }
         ui.add(egui::Label::new(egui::RichText::new("Drag to rotate. Scroll or pinch to zoom. Double-click-drag or right-drag to move.").color(pal.text_muted)).truncate());
     });
     if !st.on { ui.data_mut(|d| d.insert_temp(id(which), st)); return None; }

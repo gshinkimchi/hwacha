@@ -375,7 +375,7 @@ impl HwachaApp {
                 && st.ws_view.is_none() { self.layout.activate(&t); }
         }
         for a in std::mem::take(&mut st.pending) {
-            st.act(a, &mut self.layout);
+            st.act(a, &mut self.layout, ui.ctx());
         }
         if st.settings.light != light { ui.ctx().request_repaint(); }
     }
@@ -731,7 +731,7 @@ impl State {
         }
     }
 
-    fn act(&mut self, a: Action, layout: &mut DockLayout<Tab>) {
+    fn act(&mut self, a: Action, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
         match a {
             Action::NewProject => match self.store.create("Starter Project", project::STARTER) {
                 Ok(p) => { self.open(p); self.start(Task::TimeCourse); }
@@ -801,7 +801,7 @@ impl State {
                 self.refresh_projects();
             }
             Action::Run => self.start(self.task),
-            Action::RunTask(t) => { self.act(Action::SetTask(t), layout); self.start(t); }
+            Action::RunTask(t) => { self.act(Action::SetTask(t), layout, ctx); self.start(t); }
             Action::Stop => {
                 self.rerun = None;
                 self.run_after_load = None;
@@ -845,7 +845,8 @@ impl State {
                 self.model_changed(0.0);
                 self.example_undo_hint = replaced;
                 layout.activate(&Tab::Model);
-                self.runner.egui.request_repaint();
+                if replaced { ctx.memory_mut(|m| m.request_focus(Editor::id())); }
+                ctx.request_repaint();
                 // loading is not running (#7); with the preference on, run the panel in use, never a fixed time course (#26)
                 if self.settings.auto_simulate { self.start(self.task); }
             }

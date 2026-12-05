@@ -18,6 +18,13 @@ fn harness(tag: &str, light: bool) -> Harness<'static, HwachaApp> {
         .build_ui_state(|ui, app: &mut HwachaApp| app.show(ui), app)
 }
 
+// The application's background jobs and toast renderer must use the same context.
+fn notification_harness(tag: &str) -> Harness<'static, HwachaApp> {
+    let mut h = harness(tag, false);
+    *h.state_mut() = HwachaApp::new(h.ctx.clone(), Some(data_dir(tag)));
+    h
+}
+
 /// Step frames until no load or run is in flight (engine work happens on threads).
 fn settle(h: &mut Harness<'_, HwachaApp>) {
     for _ in 0..600 {
@@ -54,17 +61,28 @@ fn time_course_matches_closed_form() {
 
 #[test]
 fn example_runs_and_steady_state() {
-    let mut h = harness("example", false);
+    let mut h = notification_harness("example");
     settle(&mut h);
     let original = h.state().editor_text().to_owned();
     let hint = "Example loaded.";
-    h.state_mut().load_example("Simple Three Step Pathway");
+    h.get_by_label("File").click();
+    h.run_steps(3);
+    h.get_by_label("Examples").hover();
+    h.run_steps(4);
+    h.get_by_label("Two Tank Model").click();
     settle(&mut h);
+    assert_ne!(h.state().editor_text(), original);
     assert!(h.query_by_label_contains(hint).is_some());
     assert!(h.query_by_label_contains("It replaced this project's model.").is_none());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     settle(&mut h);
     assert_eq!(h.state().editor_text(), original);
+    assert!(h.query_by_label_contains(hint).is_none());
+    h.state_mut().load_example("Simple Three Step Pathway");
+    settle(&mut h);
+    assert!(h.query_by_label_contains(hint).is_some());
+    h.event(egui::Event::Text(" ".into()));
+    settle(&mut h);
     assert!(h.query_by_label_contains(hint).is_none());
     h.state_mut().load_example("Simple Three Step Pathway");
     settle(&mut h);
@@ -278,7 +296,7 @@ fn start_screen_light() {
 
 #[test]
 fn exports_write_real_files() {
-    let mut h = harness("export", false);
+    let mut h = notification_harness("export");
     settle(&mut h);
     h.state_mut().load_example("Simple Three Step Pathway");
     settle(&mut h);
@@ -288,6 +306,7 @@ fn exports_write_real_files() {
         h.state_mut().export(kind, dir.join(file));
     }
     settle(&mut h);
+    assert!(h.query_by_label("Saved").is_none());
     let sbml = std::fs::read_to_string(dir.join("m.xml")).unwrap();
     let mut rr = hwacha_engine::RoadRunner::new();
     rr.load_sbml(&sbml, None).expect("exported SBML reloads in the engine");
@@ -304,12 +323,13 @@ fn exports_write_real_files() {
 
 #[test]
 fn deterministic_stop_abandons_the_run() {
-    let mut h = harness("abandon", false);
+    let mut h = notification_harness("abandon");
     settle(&mut h);
     h.state_mut().run_task(Task::TimeCourse);
     h.state_mut().stop();
     settle(&mut h);
     assert!(h.state().plotted().is_empty(), "an abandoned run's result is discarded");
+    h.get_by_role_and_label(egui::accesskit::Role::Status, "Run abandoned");
 }
 
 /// #7: picking an example loads it and runs nothing; #26: no tab is left showing the previous model's result.
@@ -637,7 +657,7 @@ fn font_size_spin_buttons() {
 /// Text View: the table's text size steps with − / + and is kept in the settings.
 #[test]
 fn text_view_size_spin() {
-    let mut h = harness("textsize", false);
+    let mut h = notification_harness("textsize");
     settle(&mut h);
     h.state_mut().run_task(Task::TimeCourse);
     settle(&mut h);
@@ -664,6 +684,15 @@ fn text_view_size_spin() {
     h.run_steps(8);
     assert!(h.query_by_label("Copied").is_none());
     assert!(h.query_by_label("Copy").is_some());
+    h.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() { m.surrender_focus(id); }
+    });
+    h.event(egui::Event::Copy);
+    h.step();
+    assert!(h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &copied)));
+    h.step();
+    assert!(h.query_by_label("Copied").is_none());
+    assert!(h.query_by_label("Selected rows copied").is_none());
 }
 
 /// #35: a bad number in End Time is refused with a message that stays until the value is fixed.
