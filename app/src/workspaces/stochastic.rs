@@ -36,7 +36,7 @@ impl Default for Settings {
     }
 }
 
-/// The request for `runs` replicates from `seed`, with every floating species selected by default.
+/// The request for `runs` replicates from `seed`, with the model's default variables selected.
 pub fn request(start: f64, end: f64, points: usize, runs: usize, seed: u64) -> TimeCourseRequest {
     TimeCourseRequest { start_time: start, end_time: end, number_of_points: points,
                         stochastic: Some(Ssa { replicates: runs, seed }), ..Default::default() }

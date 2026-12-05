@@ -67,6 +67,29 @@ fn example_runs_and_steady_state() {
     assert!(ss.value.abs() < 1e-6, "residual {}", ss.value);
 }
 
+#[test]
+fn two_tank_defaults_are_checked_and_displayed() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, by};
+
+    let mut h = harness("two-tank", false);
+    settle(&mut h);
+    h.state_mut().load_example("Two Tank Model");
+    settle(&mut h);
+    h.state_mut().run_task(Task::TimeCourse);
+    settle(&mut h);
+    assert_eq!(h.state().run_error(), None);
+    assert_eq!(h.state().plotted().into_iter().map(|s| s.name).collect::<Vec<_>>(), ["h1", "h2"]);
+
+    h.state_mut().show_tab(Tab::Text);
+    h.run_steps(4);
+    for id in ["h1", "h2"] {
+        let check = h.get_by_role_and_label(Role::CheckBox, id);
+        assert_eq!(check.accesskit_node().toggled(), Some(Toggled::True));
+        assert!(h.query(by().role(Role::Label).value(id)).is_some(), "missing Text View column {id}");
+    }
+}
+
 fn snapshot(light: bool, (dark_theme, light_theme): (DarkTheme, LightTheme), name: &str) {
     let mut h = harness(name, light);
     let settings = h.state_mut().settings_mut();

@@ -546,15 +546,15 @@ impl State {
         self.info = Some(info);
     }
 
-    /// The selection the engine gets (empty = every floating species; all unchecked = time only).
+    /// The selection the engine gets (empty project selection uses the model defaults).
     pub(crate) fn selection(&self) -> Vec<String> {
         let p = self.project.as_ref().unwrap();
         if !p.selection.is_empty() {
             let s: Vec<String> = p.selection.iter().filter(|s| !s.is_empty()).cloned().collect();
-            // an empty list would make the engine side pick every floating species again
+            // An empty request would resolve to the model defaults instead of time only.
             return if s.is_empty() { vec!["time".into()] } else { s };
         }
-        self.info.as_ref().map(|i| sim::variable_groups(i)[0].1.clone()).unwrap_or_default()
+        self.info.as_ref().map(sim::default_variables).unwrap_or_default()
     }
 
     fn request(&self) -> hwacha_engine::TimeCourseRequest {

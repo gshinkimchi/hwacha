@@ -21,7 +21,7 @@ pub fn smoke() -> Result<String, String> {
     let ex = project::examples().into_iter().find(|e| e.name == "Simple Three Step Pathway").ok_or("example missing")?;
     let mut session = hwacha_engine::Session::new();
     let info = session.load_model(Some(ex.text)).map_err(|e| e.to_string())?;
-    let selection_list = info.floating_species.into_iter().map(|(k, _)| k).collect();
+    let selection_list = sim::default_variables(&info);
     let req = hwacha_engine::TimeCourseRequest { start_time: 0.0, end_time: 10.0, number_of_points: 101, selection_list, ..Default::default() };
     let tc = session.time_course(Some(ex.text), &req, &Default::default()).map_err(|e| e.to_string())?;
     let ok = !tc.rows.is_empty() && tc.column_names.len() > 1 && tc.rows.iter().flatten().all(|v| v.is_finite());
