@@ -11,4 +11,4 @@ name = "hwacha_validation"
 hwacha-engine = { path = "../.." }
 serde_json = { version = "1", features = ["preserve_order"] }  # payload key order matters (ratelaws, Python dict order)
 libm = "0.2"          # modelmri: erfc, lgamma
-sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536" }  # ratelaws: reaction structure from the current SBML
+sbml-io.workspace = true  # ratelaws: reaction structure from the current SBML

@@ -127,14 +127,17 @@ pub(crate) fn graph_options_button(ui: &mut egui::Ui, id: &str) {
     if b.clicked() { ui.data_mut(|d| { let o = d.get_temp_mut_or(egui::Id::unique((id, "graph_options_open")), false); *o = !*o; }); }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphKind { Standard, Scan, Bode }
+
 /// The Graph options pane of plot `id`: the project's one set of plot settings, shared by every plot that shows it.
 /// Drawn in place, between the plot's button row and the plot, so the plot stays in view (only shorter) while
 /// settings change, and no other pane changes width. Tabs keep it one short strip of
 /// fixed height however many settings there are, so the plot does not jump when the tab changes.
 /// `series`: one colour swatch per non-marker entry (markers tint the data table); `scan` adds the scan gradients.
 /// Err: a data file that did not load.
-fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project::Project, fields: &mut HashMap<String, NumField>,
-                 settings: &mut crate::project::Settings, series: &[Series], scan: bool) -> Result<(), String> {
+pub(crate) fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project::Project, fields: &mut HashMap<String, NumField>,
+                            settings: &mut crate::project::Settings, series: &[Series], kind: GraphKind) -> Result<(), String> {
     let open_id = egui::Id::unique((id, "graph_options_open"));
     let mut open = ui.data(|d| d.get_temp(open_id).unwrap_or(false));
     if open && ui.input(|i| i.key_pressed(egui::Key::Escape)) { open = false; }
@@ -148,10 +151,13 @@ fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project::Project, f
         let h = (ui.available_height() * 0.3).clamp(110.0, 220.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(SegmentedControl::new(&mut tab, ["General", "Axes", "Grid", "Lines", "Data"]).id_salt((id, "graph_options_tabs")));
+            let options: &[&str] = if kind == GraphKind::Bode { &["General", "Grid", "Lines"] }
+                                  else { &["General", "Axes", "Grid", "Lines", "Data"] };
+            ui.add(SegmentedControl::new(&mut tab, options.iter().copied()).id_salt((id, "graph_options_tabs")));
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt((id, "graph_options", tab)).min_scrolled_height(h).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-                match tab {
+                let panel = if kind == GraphKind::Bode && tab > 0 { tab + 1 } else { tab };
+                match panel {
                     0 => {
                         ui.horizontal(|ui| {
                             let label = ui.label("Plot background");
@@ -242,7 +248,7 @@ fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project::Project, f
                                 p.colors.clear();
                                 p.line_styles.clear();
                             }
-                            if scan {
+                            if kind == GraphKind::Scan {
                                 ui.add(Select::new("scan_colors", &mut p.scan_colors).options(workspaces::SCAN_GRADIENTS.iter().enumerate().map(|(i, g)| (i, g.0)))
                                     .label("Scan colours")).on_hover_text("First scan value at the start, last at the end.");
                             }
@@ -337,7 +343,7 @@ fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project::Project, f
 /// [`workspaces::plot_y`] with the project's Graph options (fixed y axis, grid); keeps the y range shown for "Use current view".
 pub(crate) fn plot_styled(ui: &mut egui::Ui, id: &str, x: &str, y: &str, series: &[Series], p: Option<&crate::project::Project>) -> egui_plot::PlotResponse<()> {
     let fixed = p.filter(|p| p.y_fixed && p.y_min < p.y_max).map(|p| [p.y_min, p.y_max]);
-    let grid = p.map_or(Some(workspaces::Grid::default()), |p| p.grid.then_some(workspaces::Grid { strength: p.grid_strength, x: p.grid_x, y: p.grid_y, minor_x: p.grid_minor_x, minor_y: p.grid_minor_y }));
+    let grid = workspaces::Grid::project(p);
     let log = p.map_or([false, false], |p| [p.log_x, p.log_y]);
     let title = |i: usize, fallback: &str| {
         let Some(title) = p.map(|p| &p.axis_titles[i]) else { return RichText::new(fallback) };
@@ -446,7 +452,7 @@ fn solver_settings(ui: &mut egui::Ui, fields: &mut HashMap<String, NumField>, s:
     }
 }
 
-fn section(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
     ui.label(RichText::new(text).strong().size(12.0).color(Theme::current(ui.ctx()).palette.text_muted));
 }
@@ -784,14 +790,7 @@ impl State {
             let g = self.project.as_ref().map_or(0, |p| p.scan_colors);
             Series { rgb: Some(workspaces::scan_color(g, (i - 1) / per, (t.columns.len() - 1) / per)), ..Series::line(name, pts).styled((i - 1) / per, 0) }
         }).map(|mut s: Series| {
-            if let Some(p) = &self.project {
-                s.width = p.line_width;
-                if let Some(c) = p.colors.get(&s.name) { s.rgb = Some(egui::Color32::from_rgb(c[0], c[1], c[2])); }
-                if let Some(st) = p.line_styles.get(&s.name) {
-                    if let Some(w) = st.width { s.width = w; }
-                    if let Some(d) = st.dash { s.dash = d; }
-                }
-            }
+            if let Some(p) = &self.project { s.apply_style(p); }
             s
         }).collect();
         if t.columns[x] == "time" && let Some(p) = &self.project && !p.datasets.is_empty() { data_series(&mut s, &p.datasets); }
@@ -816,7 +815,8 @@ impl State {
     fn plot_options(&mut self, ui: &mut egui::Ui, id: &str, series: &[Series], scan: bool) {
         let Some(p) = &mut self.project else { return };
         let before = self.settings.plot_bg;
-        if let Err(e) = graph_options(ui, id, p, &mut self.fields, &mut self.settings, series, scan) {
+        let kind = if scan { GraphKind::Scan } else { GraphKind::Standard };
+        if let Err(e) = graph_options(ui, id, p, &mut self.fields, &mut self.settings, series, kind) {
             self.error("Data not loaded", e);
         }
         if self.settings.plot_bg != before {

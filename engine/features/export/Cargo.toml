@@ -9,7 +9,7 @@ name = "hwacha_export"
 doctest = false  # no doc examples; avoids rustdoc racing the shared target dir
 
 [dependencies]
-sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536" }
+sbml-io.workspace = true
 hwacha-engine = { path = "../.." }
 hwacha-pathway = { path = "../pathway" }
 hwacha-sbml-import = { path = "../sbmlimport" }

@@ -9,8 +9,8 @@ name = "hwacha_sbml_import"
 
 [dependencies]
 hwacha-engine = { path = "../.." }
-sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536" }
-antimony = { package = "antimony-rs", git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536", features = ["sbml"] }
+sbml-io.workspace = true
+antimony.workspace = true
 hwacha-pathway = { path = "../pathway" }
 ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] } # TLS provider: rustls-rustcrypto, installed by the app (pure Rust, no ring)
 serde_json = "1"

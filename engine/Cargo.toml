@@ -8,14 +8,18 @@ description = "Hwacha's in-process engine API: model session, simulations, featu
 name = "hwacha_engine"
 
 [dependencies]
-roadrunner_nitro = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536" }
-antimony = { package = "antimony-rs", git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536", features = ["sbml"] }
+roadrunner_nitro = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "75a14552dd862ca1f3e46be423375e1efa2cfc09" }
+antimony.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # feature crates live in features/<name>/ (owned by their agents); one shared target/
 [workspace]
 members = [".", "features/*"]
+
+[workspace.dependencies]
+antimony = { package = "antimony-rs", git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "75a14552dd862ca1f3e46be423375e1efa2cfc09", features = ["sbml"] }
+sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "75a14552dd862ca1f3e46be423375e1efa2cfc09" }
 
 [profile.release]
 lto = "fat"

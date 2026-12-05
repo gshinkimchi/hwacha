@@ -318,7 +318,7 @@ mod tests {
         c.parsing.push(("late.csv".into(), runner.spawn(|_| Ok(json!({})))));
         let mut h = egui_kittest::Harness::new_ui_state(move |ui, c: &mut Calibrate| {
             let (theme, mut proposal) = (elegance::Theme::current(ui.ctx()), None);
-            let ctx = AppCtx { antimony: "", theme: &theme, proposal: &mut proposal, runner: &runner, time_course: Default::default(), graph: None, edit_model: false, model_edit: None, editor_history: (false, false), export_sbml: false };
+            let ctx = AppCtx { antimony: "", theme: &theme, proposal: &mut proposal, runner: &runner, time_course: Default::default(), model_info: None, graph: None, graph_settings: None, edit_model: false, model_edit: None, editor_history: (false, false), export_sbml: false };
             sources(c, ui, &ctx);
         }, c);
         h.get_by_label("Clear").click();

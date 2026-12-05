@@ -387,7 +387,7 @@ impl State {
     fn with_ai<R>(&mut self, egui: &egui::Context, f: impl FnOnce(&mut workspaces::ai::Assistant, &mut AppCtx) -> R) -> R {
         let theme = Theme::current(egui);
         let State { assistant, editor, proposal, runner, .. } = self;
-        f(assistant, &mut AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course: Default::default(), graph: None, edit_model: false, model_edit: None, editor_history: (false, false), export_sbml: false })
+        f(assistant, &mut AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course: Default::default(), model_info: None, graph: None, graph_settings: None, edit_model: false, model_edit: None, editor_history: (false, false), export_sbml: false })
     }
 
     /// Workspace `i`'s controls (left panel) or output (its tab), with the app as it sees it.
@@ -396,11 +396,14 @@ impl State {
         self.drawn |= 1 << i;
         if !controls { self.splitters(ui, false); }
         let time_course = if self.project.is_some() { self.request() } else { Default::default() };
-        let State { workspaces, editor, proposal, runner, project, .. } = self;
+        let model_info = (self.status == ModelStatus::Loaded).then_some(self.info.as_ref()).flatten();
+        let State { workspaces, editor, proposal, runner, project, settings, fields, .. } = self;
+        let before = settings.plot_bg;
         let graph = project.as_mut();
-        let mut ctx = AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course, graph, edit_model: false, model_edit: None, editor_history: editor.history(), export_sbml: false };
+        let mut ctx = AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course, model_info, graph, graph_settings: Some((settings, fields)), edit_model: false, model_edit: None, editor_history: editor.history(), export_sbml: false };
         if controls { workspaces[i].controls(ui, &mut ctx) } else { workspaces[i].output(ui, &mut ctx) }
         let AppCtx { edit_model, model_edit, export_sbml, .. } = ctx;
+        if settings.plot_bg != before { let _ = self.store.save_settings(settings); }
         let changed = match model_edit {
             Some(workspaces::ModelEdit::Replace(text)) => {
                 let changed = editor.text != text;
