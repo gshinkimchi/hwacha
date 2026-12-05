@@ -55,7 +55,7 @@ fn start_with(tag: &str, extra: &[&str]) -> (Mcp, std::path::PathBuf) {
 
 #[test]
 fn ode_defaults_in_mcp_runs() {
-    let (mut m, _) = start("ode-defaults");
+    let (mut m, root) = start("ode-defaults");
     let source = include_str!("../assets/examples/Two-Tank-Model.ant");
     m.ok(1, "load_model", json!({"antimony": source}));
 
@@ -70,6 +70,10 @@ fn ode_defaults_in_mcp_runs() {
     assert_eq!(values.len(), 2);
     assert!((values["h1"].as_f64().unwrap() - 5.0).abs() < 1e-6);
     assert!((values["h2"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

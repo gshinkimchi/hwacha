@@ -582,7 +582,7 @@ impl State {
         let Some(p) = &self.project else { return };
         if task == Task::History { return; }
         // Resolve the default variables and slider metadata before building a request for a new or restored model.
-        if self.info.is_none() && self.status == ModelStatus::Loading {
+        if self.status == ModelStatus::Loading {
             self.run_after_load = Some((task, reset, slider_refresh));
             return;
         }

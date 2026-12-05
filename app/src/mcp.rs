@@ -235,13 +235,21 @@ impl Server {
     fn simulate(&self, a: &Value, ctx: &Ctx) -> Result<Value, Error> {
         let points = a["points"].as_u64().unwrap_or(101) as usize;
         if !(2..=100_000).contains(&points) { return Err(Error::value("points must be between 2 and 100000.")); }
-        let selection_list = simulation_selection(&mut self.session(), &a["selections"])?;
         let stochastic = a["stochastic"].as_bool().unwrap_or(false).then(|| Stochastic {
             replicates: a["replicates"].as_u64().unwrap_or(1) as usize, seed: a["seed"].as_u64().unwrap_or(0) });
-        let req = TimeCourseRequest { start_time: a["start"].as_f64().unwrap_or(0.0), end_time: a["end"].as_f64().unwrap_or(10.0), number_of_points: points,
-            selection_list, variable_values: values(&a["values"])?, reset_initial_conditions: a["reset"].as_bool().unwrap_or(true), stochastic, ..Default::default() };
-        let tc = if req.stochastic.is_some() { gillespie(&self.source()?, &req, ctx.cancel_flag())? } // private models, session stays free
-                 else { self.session().time_course(None, &req, ctx.cancel_flag())? };
+        let mut req = TimeCourseRequest { start_time: a["start"].as_f64().unwrap_or(0.0), end_time: a["end"].as_f64().unwrap_or(10.0), number_of_points: points,
+            variable_values: values(&a["values"])?, reset_initial_conditions: a["reset"].as_bool().unwrap_or(true), stochastic, ..Default::default() };
+        let tc = {
+            let mut session = self.session();
+            req.selection_list = simulation_selection(&mut session, &a["selections"])?;
+            if req.stochastic.is_some() {
+                let source = session.source().ok_or_else(|| Error::runtime("No model loaded."))?.to_owned();
+                drop(session); // Gillespie runs on private models.
+                gillespie(&source, &req, ctx.cancel_flag())?
+            } else {
+                session.time_course(None, &req, ctx.cancel_flag())?
+            }
+        };
         let mut v = serde_json::to_value(&tc)?;
         if let Some(p) = a["csv"].as_str() { v["written"] = json!(self.write(p, hwacha::sim::csv(&tc.column_names, &tc.rows))?); }
         let n = tc.rows.len();

@@ -105,7 +105,7 @@ pub struct Project {
     /// the steady-state solver's settings (Steady State and steady-state scans share them)
     pub steady_state: hwacha_engine::SteadyStateSettings,
     pub stochastic: crate::workspaces::stochastic::Settings,
-    /// plotted variables (UI names); empty = all floating species
+    /// Plotted variables (UI names). An empty list uses the floating species and ODE states.
     pub selection: Vec<String>, pub x_axis: String,
     pub sliders: Vec<SliderState>, pub history: Vec<HistoryEntry>,
     /// Plotting tab style: line width (points) and colours the user picked, by series name

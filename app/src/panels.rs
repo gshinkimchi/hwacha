@@ -894,11 +894,10 @@ impl State {
         }
         let z = if stochastic { "molecules" }
             else if matches!(self.outcome, Some(Outcome::Scan { steady: true, .. })) { "steady-state value" } else { "value" };
-        // a time course can be drawn as a trajectory through any three result columns or floating species
+        // Offer default variables for a trajectory even if the current run omitted them.
         let table = match &self.outcome { Some(Outcome::TimeCourse(t)) if !stochastic => Some(t), _ => None };
-        // time, the floating species (so the default X, Y, Z are the first three), then the other result columns
         let mut opts = vec!["time".to_string()];
-        opts.extend(self.info.iter().flat_map(|i| sim::variable_groups(i).swap_remove(0).1));
+        opts.extend(self.info.iter().flat_map(sim::default_variables));
         for c in table.iter().flat_map(|t| &t.columns) { if !opts.contains(c) { opts.push(c.clone()); } }
         let traj = table.map(|t| (t, opts.as_slice()));
         let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Lines { x: &x, z, series: &series, traj }) else { return };
