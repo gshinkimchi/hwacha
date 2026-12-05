@@ -1,12 +1,96 @@
-//! Analyze workspace (#41): the signed interaction map. Which species activates or inhibits which,
-//! read off the engine's reduced Jacobian (`hwacha_engine::interaction_map`), drawn on its own
-//! circle layout (drag the nodes), with the feedback loops listed in the control panel.
+//! Analyze workspace: the signed interaction map and frequency response at steady state.
+mod bode;
+
 use super::{AppCtx, Job, Workspace, num};
 use egui::{Pos2, Sense, Stroke, Vec2};
 use elegance::{Accent, Button, Callout, CalloutTone, Checkbox, SegmentedControl, TextInput, Theme};
 use hwacha_engine::{InteractionMap, InteractionRequest, Point};
+use serde::{Deserialize, Serialize};
 
+#[derive(Default)]
 pub struct Interaction {
+    method: Method,
+    map: MapPanel,
+    bode: bode::BodePanel,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Method {
+    #[default]
+    Map,
+    FrequencyResponse,
+}
+
+impl Method {
+    const ALL: [Self; 2] = [Self::Map, Self::FrequencyResponse];
+
+    fn label(self) -> &'static str {
+        match self { Self::Map => "Interaction map", Self::FrequencyResponse => "Frequency response" }
+    }
+
+    fn title(self) -> &'static str {
+        match self { Self::Map => self.label(), Self::FrequencyResponse => "Frequency response (Bode plot)" }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Map => "Which species activate or inhibit which, from the Jacobian.",
+            Self::FrequencyResponse => "How an output follows a small sinusoidal change in an input, at the steady state.",
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AnalyzeState {
+    method: Method,
+    frequency_response: bode::Settings,
+}
+
+impl Workspace for Interaction {
+    fn name(&self) -> &'static str { "analyze" }
+    fn tab_label(&self) -> &str { "Analyze" }
+
+    fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+        let mut index = self.method as usize;
+        ui.add(SegmentedControl::new(&mut index, Method::ALL.map(Method::label)).fill().id_salt("analyze_method"));
+        self.method = Method::ALL[index];
+        ui.separator();
+        crate::panels::section(ui, self.method.title());
+        ui.label(egui::RichText::new(self.method.description()).small().color(ctx.theme().palette.text_muted));
+        ui.add_space(6.0);
+        match self.method {
+            Method::Map => self.map.controls(ui, ctx),
+            Method::FrequencyResponse => self.bode.controls(ui, ctx),
+        }
+    }
+
+    fn output(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+        ui.strong(self.method.title());
+        ui.separator();
+        match self.method {
+            Method::Map => self.map.output(ui),
+            Method::FrequencyResponse => self.bode.output(ui, ctx),
+        }
+    }
+
+    fn state(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(AnalyzeState {
+            method: self.method,
+            frequency_response: self.bode.settings.clone(),
+        }).ok()
+    }
+
+    fn restore(&mut self, state: Option<&serde_json::Value>) {
+        let saved: AnalyzeState = state.and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        *self = Self::default();
+        self.method = saved.method;
+        self.bode.settings = saved.frequency_response;
+    }
+}
+
+struct MapPanel {
     point: usize,
     time: String,
     orbit: bool,
@@ -20,18 +104,15 @@ pub struct Interaction {
     error: Option<String>,
 }
 
-impl Default for Interaction {
+impl Default for MapPanel {
     fn default() -> Self {
-        Interaction { point: 0, time: "10".into(), orbit: false, self_loops: true, scaled: false, job: None, map: None, pos: vec![], picked: None, error: None }
+        Self { point: 0, time: "10".into(), orbit: false, self_loops: true, scaled: false, job: None, map: None, pos: vec![], picked: None, error: None }
     }
 }
 
 fn arrow(s: i8) -> &'static str { if s > 0 { "→" } else { "⊣" } }
 
-impl Workspace for Interaction {
-    fn name(&self) -> &'static str { "analyze" }
-    fn tab_label(&self) -> &str { "Analyze" }
-
+impl MapPanel {
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
         if let Some(r) = self.job.as_mut().and_then(Job::take) {
             self.job = None;
@@ -82,7 +163,7 @@ impl Workspace for Interaction {
         });
     }
 
-    fn output(&mut self, ui: &mut egui::Ui, _ctx: &mut AppCtx) {
+    fn output(&mut self, ui: &mut egui::Ui) {
         if let Some(e) = &self.error { Callout::new(CalloutTone::Danger).title("Interaction map failed").body(e.clone()).tinted().show(ui, |_| {}); }
         let Some(m) = &self.map else { ui.label("Press Make Interaction Map in the control panel."); return };
         let pal = Theme::current(ui.ctx()).palette;

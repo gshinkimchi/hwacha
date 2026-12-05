@@ -94,6 +94,63 @@ impl Default for TimeCourseRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct SteadyStateRequest { pub variable_values: Values, pub parameter_scan_options: Option<ScanOptions>, pub solver: SteadyStateSettings }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BodeRequest {
+    pub input: String,
+    pub outputs: Vec<String>,
+    pub fmin: f64,
+    pub fmax: f64,
+    pub points: usize,
+    pub hz: bool,
+    pub variable_values: Values,
+    pub solver: SteadyStateSettings,
+}
+
+impl Default for BodeRequest {
+    fn default() -> Self {
+        Self { input: String::new(), outputs: vec![], fmin: 0.0, fmax: 0.0, points: 200,
+               hz: false, variable_values: vec![], solver: Default::default() }
+    }
+}
+
+/// Frequency response, with one row per output and one column per frequency.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodeResult {
+    pub input: String,
+    pub outputs: Vec<String>,
+    pub frequency: Vec<f64>,
+    pub hz: bool,
+    pub magnitude: Vec<Vec<f64>>,
+    #[serde(serialize_with = "serialize_bode_matrix", deserialize_with = "deserialize_bode_db")]
+    pub magnitude_db: Vec<Vec<f64>>,
+    #[serde(serialize_with = "serialize_bode_matrix", deserialize_with = "deserialize_bode_phase")]
+    pub phase: Vec<Vec<f64>>,
+    pub unstable: usize,
+}
+
+// JSON represents the -infinity dB and undefined phase of a zero response as null.
+fn serialize_bode_matrix<S: serde::Serializer>(m: &[Vec<f64>], s: S) -> Result<S::Ok, S::Error> {
+    let nullable: Vec<Vec<_>> = m.iter().map(|row| {
+        row.iter().map(|&v| v.is_finite().then_some(v)).collect()
+    }).collect();
+    nullable.serialize(s)
+}
+
+fn deserialize_bode_db<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
+    deserialize_bode_matrix(d, f64::NEG_INFINITY)
+}
+
+fn deserialize_bode_phase<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
+    deserialize_bode_matrix(d, f64::NAN)
+}
+
+fn deserialize_bode_matrix<'de, D: serde::Deserializer<'de>>(d: D, missing: f64) -> Result<Vec<Vec<f64>>, D::Error> {
+    Ok(Vec::<Vec<Option<f64>>>::deserialize(d)?.into_iter()
+        .map(|row| row.into_iter().map(|v| v.unwrap_or(missing)).collect()).collect())
+}
+
 /// The steady-state solver and its relative tolerance (roadrunner's names; the tolerance applies to nleq1/nleq2,
 /// the newton solvers have none). Defaults are the chosen solver's own. The library's other steady-state
 /// settings are left at their defaults: when a solve fails, its own last-resort solver runs whatever they say.
@@ -218,8 +275,8 @@ pub fn selectors(rr: &RoadRunner, names: &[String]) -> Vec<String> {
 
 fn species(rr: &RoadRunner) -> Vec<String> { let mut s = rr.floating_ids(); s.extend(rr.boundary_ids()); s }
 
-/// variableValues (+ the scan point) onto `rr`; returns whether an init(...) value was set.
-pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOptions>) -> Result<bool, Error> {
+/// Apply variableValues and the scan point to `rr`, setting initial conditions first.
+pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOptions>) -> Result<(), Error> {
     let mut items = values.clone();
     if let Some(s) = scan {
         items.retain(|(k, _)| *k != s.varying_parameter);
@@ -229,15 +286,13 @@ pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOpti
     // before it: set the init values first (stable sort keeps the rest in order).
     items.sort_by_key(|(name, _)| !name.starts_with("init("));
     let rules = if items.is_empty() { vec![] } else { assignment_rule_ids(rr) };
-    let mut init = false;
     for (name, v) in &items {
         if rules.contains(name) {
             return Err(Error::value(format!("'{name}' is set by an assignment rule; change the rule or its inputs instead.")));
         }
-        init |= name.starts_with("init(");
         rr.set_value(name, *v)?;
     }
-    Ok(init)
+    Ok(())
 }
 
 pub(crate) fn rows(m: &Matrix) -> Vec<Vec<f64>> { (0..m.nr).map(|i| m.data[i * m.nc..(i + 1) * m.nc].to_vec()).collect() }
@@ -290,9 +345,10 @@ impl Session {
     }
 
     fn apply(&mut self, values: &Values, scan: &Option<ScanOptions>) -> Result<(), Error> {
-        let init = apply(self.model(None)?, values, scan);
-        self.dirty_init |= init.as_ref().is_ok_and(|b| *b); // set before the failing value was reached too
-        init.map(|_| ())
+        // Even if a later setter fails, the initial values may already have changed.
+        self.dirty_init |= values.iter().any(|(name, _)| name.starts_with("init("))
+            || scan.as_ref().is_some_and(|s| s.varying_parameter.starts_with("init("));
+        apply(self.model(None)?, values, scan)
     }
 
     pub fn load_model(&mut self, source: Option<&str>) -> Result<ModelInfo, Error> {
@@ -348,6 +404,21 @@ impl Session {
         keys.extend(rule_species(rr).into_iter().filter(|s| !sp.contains(s)).map(|s| (s.clone(), s)));
         let concentrations = keys.into_iter().map(|(name, k)| Ok(Named { name, value: rr.get_value(&k)? })).collect::<Result<_, Error>>()?;
         Ok(SteadyState { value, concentrations, eigen_values, jacobian, concentration_control, flux_control, elasticities })
+    }
+
+    pub fn bode(&mut self, source: Option<&str>, p: &BodeRequest) -> Result<BodeResult, Error> {
+        self.model(source)?;
+        self.reset()?;
+        self.apply(&p.variable_values, &None)?;
+        let rr = self.model(None)?;
+        p.solver.apply(rr)?;
+        let b = rr.bode(&p.input, &p.outputs, p.fmin, p.fmax, p.points, p.hz).map_err(Error::value)?;
+        if !b.frequency.iter().all(|f| f.is_finite() && *f > 0.0)
+            || !b.frequency.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(Error::value("The frequency range could not be sampled at the requested number of points."));
+        }
+        Ok(BodeResult { input: b.input, outputs: b.outputs, frequency: b.frequency, hz: b.hz,
+                        magnitude: b.magnitude, magnitude_db: b.magnitude_db, phase: b.phase, unstable: b.unstable })
     }
 }
 

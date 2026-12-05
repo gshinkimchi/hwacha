@@ -78,7 +78,7 @@ pub trait Workspace {
     fn wide(&self) -> bool { false }
     /// What the workspace would send to the engine now, as JSON (tests).
     fn request(&self) -> Option<Value> { None }
-    /// What the workspace keeps in the project file (Calibrate only, so far); None = nothing.
+    /// What the workspace keeps in the project file; None = nothing.
     fn state(&self) -> Option<Value> { None }
     /// Back to the state an opened project saved; None: the project has none (start fresh).
     fn restore(&mut self, _state: Option<&Value>) {}
@@ -114,8 +114,11 @@ pub struct AppCtx<'a> {
     pub(crate) runner: &'a Runner,
     /// The Time Course panel's request (variables with the X Axis one, slider values).
     pub(crate) time_course: hwacha_engine::TimeCourseRequest,
+    /// Metadata from the currently loaded model, when the editor text is valid.
+    pub(crate) model_info: Option<&'a hwacha_engine::ModelInfo>,
     /// The project's Graph options, available to workspace plots.
     pub(crate) graph: Option<&'a mut crate::project::Project>,
+    pub(crate) graph_settings: Option<(&'a mut crate::project::Settings, &'a mut std::collections::HashMap<String, crate::app::NumField>)>,
     /// Set by [`AppCtx::edit_model`]: bring the Model editor to the front after this frame.
     pub(crate) edit_model: bool,
     /// Apply an explicit annotation action through the Model editor's history.
@@ -137,6 +140,16 @@ impl AppCtx<'_> {
     /// Bring the Model editor to the front, focused.
     pub fn edit_model(&mut self) { self.edit_model = true; }
     pub fn toast(&self, text: impl Into<String>) { Toast::new(text).tone(BadgeTone::Ok).show(&self.runner.egui) }
+    pub(crate) fn bode_graph_options(&mut self, ui: &mut egui::Ui, series: &[Series]) {
+        if let (Some(project), Some((settings, fields))) = (&mut self.graph, &mut self.graph_settings) {
+            let before = settings.plot_bg;
+            let _ = crate::panels::graph_options(ui, "bode", project, fields, settings, series, crate::panels::GraphKind::Bode);
+            if settings.plot_bg != before {
+                set_plot_bg(ui.ctx(), settings);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     /// An error toast that stays until dismissed; pass engine errors unchanged.
     pub fn error(&self, text: impl Into<String>) {
         Toast::new("Error").tone(BadgeTone::Danger).description(text).persistent().show(&self.runner.egui)
@@ -167,6 +180,17 @@ impl Series {
     pub fn markers(name: impl Into<String>, points: Vec<[f64; 2]>) -> Series { Series { markers: true, ..Series::line(name, points) } }
     /// Fixed colour slot and dash style, to group related curves (e.g. one colour per scan value).
     pub fn styled(mut self, color: usize, dash: u8) -> Series { (self.color, self.dash) = (Some(color), dash); self }
+
+    pub(crate) fn apply_style(&mut self, project: &crate::project::Project) {
+        self.width = project.line_width;
+        if let Some(&[r, g, b]) = project.colors.get(&self.name) {
+            self.rgb = Some(egui::Color32::from_rgb(r, g, b));
+        }
+        if let Some(style) = project.line_styles.get(&self.name) {
+            self.width = style.width.unwrap_or(self.width);
+            self.dash = style.dash.unwrap_or(self.dash);
+        }
+    }
 }
 
 /// The colour `s` is drawn in at list position `i`: the plot, the colour list and the data table all use this.
@@ -224,6 +248,13 @@ pub fn plot_bg(ctx: &egui::Context) -> Option<egui::Color32> {
 }
 type PlotBackground = (egui::Color32, crate::project::DarkTheme, crate::project::LightTheme);
 
+fn copy_plot_bg(from: &egui::Context, to: &egui::Context) {
+    let id = egui::Id::unique("plot_bg");
+    if let Some(bg) = from.data(|d| d.get_temp::<PlotBackground>(id)) {
+        to.data_mut(|d| d.insert_temp(id, bg));
+    }
+}
+
 pub(crate) fn set_plot_bg(ctx: &egui::Context, settings: &crate::project::Settings) {
     let id = egui::Id::unique("plot_bg");
     ctx.data_mut(|d| match settings.plot_bg {
@@ -270,6 +301,13 @@ pub fn on_plot_bg<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grid { pub strength: f32, pub x: bool, pub y: bool, pub minor_x: bool, pub minor_y: bool }
 impl Default for Grid { fn default() -> Self { Grid { strength: 1.0, x: true, y: true, minor_x: true, minor_y: true } } }
+impl Grid {
+    pub(crate) fn project(p: Option<&crate::project::Project>) -> Option<Self> {
+        p.map_or(Some(Self::default()), |p| p.grid.then_some(Self {
+            strength: p.grid_strength, x: p.grid_x, y: p.grid_y, minor_x: p.grid_minor_x, minor_y: p.grid_minor_y,
+        }))
+    }
+}
 
 /// An axis's grid marks: major lines at the numbered ticks (the smallest power of 10 more than `label_px` apart,
 /// `label_px` being egui_plot's label spacing for the axis, so the same numbers as egui_plot's own grid), and with
@@ -408,12 +446,16 @@ fn plot_y_on(ui: &mut egui::Ui, id: &str, x_label: egui::WidgetText, y_label: eg
         });
     // the x and y axis lines, along the bottom and left of the plot area: egui_plot draws none of its own (what
     // looked like axes were the grid's lines at zero), so they stay when the grid is off
-    let f = *r.transform.frame();
+    let f = r.transform.frame();
+    draw_plot_axes(ui, f);
+    legend.show(ui, *f, egui::Align::RIGHT, egui::TextStyle::Small);
+    r
+}
+
+fn draw_plot_axes(ui: &egui::Ui, f: &egui::Rect) {
     let axis = egui::Stroke::new(1.0, ui.visuals().text_color().gamma_multiply(0.7));
     ui.painter().line_segment([f.left_bottom(), f.right_bottom()], axis);
     ui.painter().line_segment([f.left_top(), f.left_bottom()], axis);
-    legend.show(ui, f, egui::Align::RIGHT, egui::TextStyle::Small);
-    r
 }
 
 /// Compact number text for readouts and tables: 6 significant digits.

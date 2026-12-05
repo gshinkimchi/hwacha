@@ -1,7 +1,7 @@
 //! Plot as vector PDF (#14, #16): the shapes egui painted inside the plot rect this frame
 //! (lines, segments, rects, circles, polygons, meshes, text), written as PDF paths and text.
 //! Shared by the 2D plot and both 3D views. One point on screen is one PDF point.
-use egui::epaint::{ColorMode, Shape};
+use egui::epaint::{ClippedShape, ColorMode, Shape};
 use egui::{Color32, Context, Order, Pos2, Rect};
 use std::fmt::Write;
 
@@ -13,16 +13,27 @@ pub fn plot(ctx: &Context, r: Rect) -> Vec<u8> {
     ctx.graphics(|g| {
         // tooltips and toasts float above the plot: leave them out
         for l in layers.iter().filter(|l| matches!(l.order, Order::Background | Order::Middle)) {
-            for c in g.get(*l).into_iter().flat_map(|p| p.all_entries()) {
-                let clip = c.clip_rect.intersect(r);
-                if !clip.is_positive() || !c.shape.visual_bounding_rect().intersects(clip) { continue; }
-                let _ = writeln!(s, "q {} re W n", rect(clip, r));
-                shape(&mut s, &c.shape, r);
-                s.push_str("Q\n");
-            }
+            draw_shapes(&mut s, g.get(*l).into_iter().flat_map(|p| p.all_entries()), r);
         }
     });
     document(r.width(), r.height(), &s)
+}
+
+/// Write an entire offscreen figure, including any plots outside the on-screen scroll area.
+pub(crate) fn from_shapes(shapes: &[ClippedShape], r: Rect) -> Vec<u8> {
+    let mut s = String::new();
+    draw_shapes(&mut s, shapes, r);
+    document(r.width(), r.height(), &s)
+}
+
+fn draw_shapes<'a>(s: &mut String, shapes: impl IntoIterator<Item = &'a ClippedShape>, r: Rect) {
+    for c in shapes {
+        let clip = c.clip_rect.intersect(r);
+        if !clip.is_positive() || !c.shape.visual_bounding_rect().intersects(clip) { continue; }
+        let _ = writeln!(s, "q {} re W n", rect(clip, r));
+        shape(s, &c.shape, r);
+        s.push_str("Q\n");
+    }
 }
 
 fn document(w: f32, h: f32, content: &str) -> Vec<u8> {

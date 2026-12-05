@@ -14,5 +14,5 @@ nalgebra = "0.35"  # SVD for the trust-region steps, J^T J condition number and 
 rayon = "1.12"     # parallel simulations on private models
 regex = "1"        # header / antimony patterns of the Python port (lazy groups, \b)
 libm = "0.2"       # tgamma for the dual-annealing visiting distribution
-antimony = { package = "antimony-rs", git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "a678c59731dac24873cfb9d0caf94163087dd536", features = ["sbml"] }  # Antimony -> SBML for the engine's fitting core
+antimony.workspace = true  # Antimony -> SBML for the engine's fitting core
 hwacha-sbml-import = { path = "../sbmlimport" }  # PEtab import: the SBML model -> Antimony
