@@ -519,7 +519,6 @@ impl State {
             return;
         };
         let groups = sim::variable_groups(info);
-        let default = groups[0].1.clone();
         let p = self.project.as_mut().unwrap();
         let x_before = p.x_axis.clone();
         if x_axis {
@@ -530,7 +529,7 @@ impl State {
         section(ui, "Y Axis");
         let mut names = vec![(0usize, "All".to_string())];
         names.extend(groups.iter().enumerate().filter(|g| !g.1.1.is_empty()).map(|(i, g)| (i + 1, g.0.to_string())));
-        // Floating Species by default (#11); All when this model has none of the chosen class
+        // Fall back to All when the chosen group is absent, so ODE-only models show their defaults.
         if !names.iter().any(|n| n.0 == self.var_group) { self.var_group = 0; }
         ui.add(Select::new("show", &mut self.var_group).options(names).label("Show").width(ui.available_width()));
         ui.add(TextInput::new(&mut self.var_filter).hint("Variable Name").desired_width(ui.available_width()).id_salt("varfilter")).accessible_name("Filter variables");
@@ -539,37 +538,40 @@ impl State {
             .filter(|(i, _)| self.var_group == 0 || self.var_group == i + 1)
             .map(|(i, g)| (i, g.1.iter().filter(|v| v.to_lowercase().contains(&f)).cloned().collect::<Vec<_>>()))
             .filter(|g| !g.1.is_empty()).collect();
-        if p.selection.is_empty() { p.selection = default; }
-        let before = p.selection.clone();
+        let before = if p.selection.is_empty() { sim::default_variables(info) } else { p.selection.clone() };
+        let mut selection = before.clone();
         ui.horizontal(|ui| {
             if ui.add(Button::new("Select All").outline()).clicked() {
-                for v in shown.iter().flat_map(|g| &g.1) { if !p.selection.contains(v) { p.selection.push(v.clone()); } }
+                for v in shown.iter().flat_map(|g| &g.1) { if !selection.contains(v) { selection.push(v.clone()); } }
             }
             if ui.add(Button::new("Unselect All").outline()).clicked() {
-                p.selection.retain(|s| !shown.iter().any(|g| g.1.contains(s)));
+                selection.retain(|s| !shown.iter().any(|g| g.1.contains(s)));
             }
         });
         for (gi, vars) in &shown {
-            let n_on = vars.iter().filter(|v| p.selection.contains(v)).count();
+            let n_on = vars.iter().filter(|v| selection.contains(v)).count();
             let mut all = n_on == vars.len();
             if ui.add(Checkbox::new(&mut all, RichText::new(groups[*gi].0).strong()).indeterminate(n_on > 0 && n_on < vars.len())).changed() {
-                p.selection.retain(|s| !vars.contains(s));
-                if all { p.selection.extend(vars.iter().cloned()); }
+                selection.retain(|s| !vars.contains(s));
+                if all { selection.extend(vars.iter().cloned()); }
             }
             ui.indent(*gi, |ui| {
                 for v in vars {
-                    let mut on = p.selection.contains(v);
+                    let mut on = selection.contains(v);
                     if ui.add(Checkbox::new(&mut on, v)).changed() {
-                        if on { p.selection.push(v.clone()); } else { p.selection.retain(|s| s != v); }
+                        if on { selection.push(v.clone()); } else { selection.retain(|s| s != v); }
                     }
                 }
             });
         }
         // the run only returns the variables selected when it started: a changed selection re-runs it, as a slider does
-        let changed = p.selection != before || p.x_axis != x_before;
-        // empty means "default (floating species)": a blank marker keeps Unselect All honest
-        if p.selection.is_empty() { p.selection.push(String::new()); }
-        if changed && self.task == Task::TimeCourse { self.start(Task::TimeCourse); }
+        let changed = selection != before;
+        if changed {
+            // A blank marker records an explicit Unselect All.
+            if selection.is_empty() { selection.push(String::new()); }
+            p.selection = selection;
+        }
+        if (changed || p.x_axis != x_before) && self.task == Task::TimeCourse { self.start(Task::TimeCourse); }
     }
 
     fn scan_panel(&mut self, ui: &mut egui::Ui) {
@@ -899,11 +901,10 @@ impl State {
         }
         let z = if stochastic { "molecules" }
             else if matches!(self.outcome, Some(Outcome::Scan { steady: true, .. })) { "steady-state value" } else { "value" };
-        // a time course can be drawn as a trajectory through any three result columns or floating species
+        // Offer default variables for a trajectory even if the current run omitted them.
         let table = match &self.outcome { Some(Outcome::TimeCourse(t)) if !stochastic => Some(t), _ => None };
-        // time, the floating species (so the default X, Y, Z are the first three), then the other result columns
         let mut opts = vec!["time".to_string()];
-        opts.extend(self.info.iter().flat_map(|i| sim::variable_groups(i).swap_remove(0).1));
+        opts.extend(self.info.iter().flat_map(sim::default_variables));
         for c in table.iter().flat_map(|t| &t.columns) { if !opts.contains(c) { opts.push(c.clone()); } }
         let traj = table.map(|t| (t, opts.as_slice()));
         let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Lines { x: &x, z, series: &series, traj }) else { return };

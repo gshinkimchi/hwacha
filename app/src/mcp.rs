@@ -235,16 +235,21 @@ impl Server {
     fn simulate(&self, a: &Value, ctx: &Ctx) -> Result<Value, Error> {
         let points = a["points"].as_u64().unwrap_or(101) as usize;
         if !(2..=100_000).contains(&points) { return Err(Error::value("points must be between 2 and 100000.")); }
-        let selection_list = match strings(&a["selections"]) {
-            Some(s) => s,
-            None => self.session().model(None)?.floating_ids(),
-        };
         let stochastic = a["stochastic"].as_bool().unwrap_or(false).then(|| Stochastic {
             replicates: a["replicates"].as_u64().unwrap_or(1) as usize, seed: a["seed"].as_u64().unwrap_or(0) });
-        let req = TimeCourseRequest { start_time: a["start"].as_f64().unwrap_or(0.0), end_time: a["end"].as_f64().unwrap_or(10.0), number_of_points: points,
-            selection_list, variable_values: values(&a["values"])?, reset_initial_conditions: a["reset"].as_bool().unwrap_or(true), stochastic, ..Default::default() };
-        let tc = if req.stochastic.is_some() { gillespie(&self.source()?, &req, ctx.cancel_flag())? } // private models, session stays free
-                 else { self.session().time_course(None, &req, ctx.cancel_flag())? };
+        let mut req = TimeCourseRequest { start_time: a["start"].as_f64().unwrap_or(0.0), end_time: a["end"].as_f64().unwrap_or(10.0), number_of_points: points,
+            variable_values: values(&a["values"])?, reset_initial_conditions: a["reset"].as_bool().unwrap_or(true), stochastic, ..Default::default() };
+        let tc = {
+            let mut session = self.session();
+            req.selection_list = simulation_selection(&mut session, &a["selections"])?;
+            if req.stochastic.is_some() {
+                let source = session.source().ok_or_else(|| Error::runtime("No model loaded."))?.to_owned();
+                drop(session); // Gillespie runs on private models.
+                gillespie(&source, &req, ctx.cancel_flag())?
+            } else {
+                session.time_course(None, &req, ctx.cancel_flag())?
+            }
+        };
         let mut v = serde_json::to_value(&tc)?;
         if let Some(p) = a["csv"].as_str() { v["written"] = json!(self.write(p, hwacha::sim::csv(&tc.column_names, &tc.rows))?); }
         let n = tc.rows.len();
@@ -299,8 +304,14 @@ impl Server {
             let r = if tc {
                 self.simulate(&json!({"end": a["end"].as_f64().unwrap_or(10.0), "points": a["points"].as_u64().unwrap_or(101), "selections": a["selections"], "values": vals}), ctx)
             } else {
-                self.steady(&json!({"values": vals})).map(|ss| json!({"value": ss["value"],
-                    "concentrations": ss["concentrations"].as_array().into_iter().flatten().map(|c| (c["name"].as_str().unwrap_or_default().to_string(), c["value"].clone())).collect::<Map<_, _>>()}))
+                (|| {
+                    let mut session = self.session();
+                    let selection = simulation_selection(&mut session, &a["selections"])?;
+                    let req = SteadyStateRequest { variable_values: values(&vals)?, ..Default::default() };
+                    let (value, selected) = session.steady_state_selected(None, &req, &selection)?;
+                    let concentrations: Map<_, _> = selected.into_iter().map(|c| (c.name, json!(c.value))).collect();
+                    Ok(json!({"value": value, "concentrations": concentrations}))
+                })()
             };
             let mut row = json!({"x": x});
             match r { // one failing point is reported, not hidden
@@ -342,6 +353,13 @@ impl Server {
 
 fn strings(v: &Value) -> Option<Vec<String>> {
     v.as_array().filter(|a| !a.is_empty()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+}
+
+fn simulation_selection(session: &mut Session, requested: &Value) -> Result<Vec<String>, Error> {
+    match strings(requested).filter(|s| !s.is_empty()) {
+        Some(selection) => Ok(selection),
+        None => Ok(hwacha::sim::default_variables(&session.load_model(None)?)),
+    }
 }
 
 fn values(v: &Value) -> Result<Values, Error> {
@@ -569,7 +587,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         "start": {"type": "number", "default": 0}, "end": {"type": "number", "default": 10},
         "points": {"type": "integer", "default": 101, "minimum": 2, "maximum": 100000},
         "selections": {"type": "array", "items": {"type": "string"},
-                       "description": "Ids to record: species (concentration), reaction (flux), parameter, \"S1'\" rate. Default: all floating species."},
+                       "description": "Ids to record: species (concentration), reaction (flux), parameter, \"S1'\" rate. Default: floating species and ODE states."},
         "values": values_s, "reset": {"type": "boolean", "default": true},
         "stochastic": {"type": "boolean", "default": false, "description": "Gillespie SSA instead of ODE."},
         "replicates": {"type": "integer", "default": 1, "minimum": 1, "description": "Stochastic: >1 returns mean and mean ± sd columns."},
@@ -606,8 +624,8 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         Ok(json!({"value": ss["value"], "concentrations": ss["concentrations"], "fluxControl": ss["fluxControl"],
                   "concentrationControl": ss["concentrationControl"], "elasticities": ss["elasticities"]}))
     }));
-    add("parameter_scan", "Vary one parameter over values (or start/stop/steps); steady_state mode returns concentrations per value, \
-        time_course mode one trajectory per value. Reports progress; cancellable (returns the points done); stops at the reply size limit with truncated: true and the points done.", obj(json!({
+    add("parameter_scan", "Vary one parameter over values (or start/stop/steps); steady_state mode returns selected species concentrations and ODE states per value, \
+        time_course mode one trajectory per value. Both default to floating species and ODE states. Reports progress; cancellable (returns the points done); stops at the reply size limit with truncated: true and the points done.", obj(json!({
         "parameter": {"type": "string", "description": "Id to vary, e.g. 'k1' or 'init([S1])'."},
         "values": {"type": "array", "items": {"type": "number"}}, "start": {"type": "number"}, "stop": {"type": "number"},
         "steps": {"type": "integer", "minimum": 2, "maximum": 1000}, "log": {"type": "boolean", "default": false},

@@ -33,13 +33,21 @@ impl Outcome {
     }
 }
 
+fn floating_variables(m: &ModelInfo) -> impl Iterator<Item = &String> {
+    m.floating_species.iter().map(|(id, _)| id).chain(&m.rule_species)
+}
+
+/// Floating species followed by ODE state variables in model order.
+pub fn default_variables(m: &ModelInfo) -> Vec<String> {
+    floating_variables(m).filter(|id| !m.rate_rules.contains(id))
+        .chain(&m.rate_rules).cloned().collect()
+}
+
 /// The Y Axis list, grouped as in the spec (§7.1).
 pub fn variable_groups(m: &ModelInfo) -> Vec<(&'static str, Vec<String>)> {
     let ids = |v: &Vec<(String, f64)>| v.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
-    let mut fl = ids(&m.floating_species);
-    fl.extend(m.rule_species.iter().cloned());
     vec![
-        ("Floating Species", fl),
+        ("Floating Species", floating_variables(m).cloned().collect()),
         ("Boundary Species", ids(&m.boundary_species)),
         ("Rate of Changes", m.floating_species.iter().map(|(k, _)| format!("{k}'")).collect()),
         ("Parameters", ids(&m.parameters).into_iter().filter(|p| !m.rate_rules.contains(p)).collect()),
@@ -88,11 +96,11 @@ fn delimited<'a>(columns: &[String], rows: impl IntoIterator<Item = &'a Vec<f64>
     out
 }
 
-/// An empty selection means every floating species of the model as loaded now.
+/// Resolve an empty selection against the currently loaded model.
 pub fn default_selection(ctx: &Ctx, source: &str, req: &mut TimeCourseRequest) -> Result<(), Error> {
     if req.selection_list.is_empty() {
         let info = ctx.session().load_model(Some(source))?;
-        req.selection_list = variable_groups(&info).swap_remove(0).1;
+        req.selection_list = default_variables(&info);
     }
     Ok(())
 }
@@ -165,8 +173,8 @@ pub(crate) fn run_scan(ctx: &Ctx, source: &str, mut base: TimeCourseRequest, set
         if ctx.cancelled() { break; }
         let opt = Some(ScanOptions { varying_parameter: param.into(), varying_parameter_value: v });
         if steady {
-            let ss = session.steady_state(Some(source), &SteadyStateRequest { variable_values: base.variable_values.clone(), parameter_scan_options: opt, solver: solver.clone() })?;
-            let pick: Vec<&hwacha_engine::Named> = ss.concentrations.iter().filter(|c| base.selection_list.is_empty() || base.selection_list.contains(&c.name)).collect();
+            let req = SteadyStateRequest { variable_values: base.variable_values.clone(), parameter_scan_options: opt, solver: solver.clone() };
+            let (_, pick) = session.steady_state_selected(Some(source), &req, &base.selection_list)?;
             if table.columns.is_empty() { table.columns = std::iter::once(label.to_string()).chain(pick.iter().map(|c| c.name.clone())).collect(); }
             table.rows.push(std::iter::once(v).chain(pick.iter().map(|c| c.value)).collect());
         } else {
@@ -198,6 +206,49 @@ pub fn error_line(msg: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_tank_defaults_in_time_course_and_scans() {
+        let example = crate::project::examples().into_iter().find(|e| e.name == "Two Tank Model").unwrap();
+        let source = example.text;
+        let ctx = Ctx::for_source(source).unwrap();
+        let req = TimeCourseRequest::default();
+
+        let course = time_course(&ctx, source, &req).unwrap();
+        assert_eq!(course.table().unwrap().columns, ["time", "h1", "h2"]);
+
+        let scan_course = scan(&ctx, source, &req, "Q1", &[10.0], false).unwrap();
+        assert_eq!(scan_course.table().unwrap().columns, ["time", "h1 [Q1=10]", "h2 [Q1=10]"]);
+
+        let scan_steady = scan(&ctx, source, &req, "Q1", &[10.0, 20.0], true).unwrap();
+        let table = scan_steady.table().unwrap();
+        assert_eq!(table.columns, ["Q1", "h1", "h2"]);
+        assert_eq!(table.rows.len(), 2);
+        for (row, (q, h1, h2)) in table.rows.iter().zip([(10.0, 5.0, 15.0), (20.0, 10.0, 25.0)]) {
+            assert_eq!(row[0], q);
+            assert!((row[1] - h1).abs() < 1e-6 && (row[2] - h2).abs() < 1e-6, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_model_defaults_and_explicit_selection() {
+        let source = "J1: $X -> S; k*X\nJ2: S -> ; S\nX = 1\nS = 0\nk = 2\nz' = k - z\na' = 2*k - a\nz = 0\na = 0";
+        let ctx = Ctx::for_source(source).unwrap();
+        let req = TimeCourseRequest::default();
+        let course = time_course(&ctx, source, &req).unwrap();
+        assert_eq!(course.table().unwrap().columns, ["time", "S", "z", "a"]);
+
+        let steady = scan(&ctx, source, &req, "k", &[2.0], true).unwrap();
+        let table = steady.table().unwrap();
+        assert_eq!(table.columns, ["k", "S", "z", "a"]);
+        for (value, expected) in table.rows[0].iter().zip([2.0, 2.0, 2.0, 4.0]) {
+            assert!((value - expected).abs() < 1e-6, "{:?}", table.rows[0]);
+        }
+
+        let req = TimeCourseRequest { selection_list: vec!["X".into(), "a".into()], ..req };
+        let course = time_course(&ctx, source, &req).unwrap();
+        assert_eq!(course.table().unwrap().columns, ["time", "X", "a"]);
+    }
 
     #[test]
     fn scan_grid() {

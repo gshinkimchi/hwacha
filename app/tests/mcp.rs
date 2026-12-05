@@ -54,6 +54,29 @@ fn start_with(tag: &str, extra: &[&str]) -> (Mcp, std::path::PathBuf) {
 }
 
 #[test]
+fn ode_defaults_in_mcp_runs() {
+    let (mut m, root) = start("ode-defaults");
+    let source = include_str!("../assets/examples/Two-Tank-Model.ant");
+    m.ok(1, "load_model", json!({"antimony": source}));
+
+    let course = m.ok(2, "simulate", json!({"selections": []}));
+    assert_eq!(course["columnNames"], json!(["time", "h1", "h2"]));
+
+    let course_scan = m.ok(3, "parameter_scan", json!({"mode": "time_course", "parameter": "Q1", "values": [10]}));
+    assert_eq!(course_scan["results"][0]["columnNames"], json!(["time", "h1", "h2"]));
+
+    let steady_scan = m.ok(4, "parameter_scan", json!({"parameter": "Q1", "values": [10]}));
+    let values = steady_scan["results"][0]["concentrations"].as_object().unwrap();
+    assert_eq!(values.len(), 2);
+    assert!((values["h1"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+    assert!((values["h2"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn mcp_over_stdio() {
     let (mut m, root) = start("main");
 

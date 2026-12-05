@@ -328,13 +328,30 @@ impl Session {
         Ok(TimeCourse { column_names: sel, rows, ..Default::default() })
     }
 
-    pub fn steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<SteadyState, Error> {
+    fn solve_steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<(&mut RoadRunner, f64), Error> {
         self.model(source)?;
         self.reset()?;
         self.apply(&p.variable_values, &p.parameter_scan_options)?;
-        p.solver.apply(self.model(None)?)?;
         let rr = self.model(None)?;
+        p.solver.apply(rr)?;
         let value = rr.steady_state()?;
+        Ok((rr, value))
+    }
+
+    /// Solve a scan point and read the selected species and ODE states at equilibrium.
+    pub fn steady_state_selected(&mut self, source: Option<&str>, p: &SteadyStateRequest, selection: &[String]) -> Result<(f64, Vec<Named>), Error> {
+        let (rr, value) = self.solve_steady_state(source, p)?;
+        let mut available = species(rr);
+        available.extend(rule_species(rr));
+        available.extend(rr.rate_rule_ids());
+        let names: Vec<_> = selection.iter().filter(|id| available.contains(id)).cloned().collect();
+        let keys = selectors(rr, &names);
+        let selected = names.into_iter().zip(keys).map(|(name, key)| Ok(Named { name, value: rr.get_value(&key)? })).collect::<Result<_, Error>>()?;
+        Ok((value, selected))
+    }
+
+    pub fn steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<SteadyState, Error> {
+        let (rr, value) = self.solve_steady_state(source, p)?;
         let (nf, nr) = (rr.floating_ids().len(), rr.reaction_ids().len());
         let mca = nf > 0 && nr > 0;
         let eigen_values = if nf > 0 { rr.full_eigenvalues()? } else { vec![] };
