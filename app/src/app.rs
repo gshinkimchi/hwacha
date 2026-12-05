@@ -25,9 +25,41 @@ pub enum ModelStatus { Empty, Loading, Loaded, Error(String) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
-    NewProject, Import, BioModels, ExportAnt, Export(&'static str), ExportCsv, ExportPng, ExportPdf, CopyPng, CloseProject, OpenProject(String),
+    NewProject, Import, BioModels, ExportAnt, Export(&'static str), ExportCsv, ExportPng, ExportPdf, CopyPng(CopyFeedback), CloseProject, OpenProject(String),
     DeleteProject(String), Run, RunTask(Task), Stop, SetTask(Task), ToggleSliders, ToggleTheme, LoadExample(usize),
     Restore(usize, bool), About, Prefs, Url(&'static str), ShowTab(Tab), OpenExamples, AddExample,
+}
+
+/// Transient, per-button clipboard feedback stored in egui memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CopyFeedback(egui::Id);
+
+impl CopyFeedback {
+    const SECONDS: f64 = 1.5;
+
+    pub(crate) fn new(ui: &egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug) -> Self {
+        Self(ui.make_persistent_id(("copy_feedback", salt)))
+    }
+
+    pub(crate) fn copied(self, ctx: &egui::Context) {
+        let until = ctx.input(|i| i.time) + Self::SECONDS;
+        ctx.data_mut(|d| d.insert_temp(self.0, until));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn visible(self, ui: &egui::Ui) -> bool {
+        let now = ui.input(|i| i.time);
+        if let Some(until) = ui.data(|d| d.get_temp::<f64>(self.0)) && until > now {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn button(self, ui: &egui::Ui, label: &str) -> Button {
+        if self.visible(ui) { Button::icon_text(glyphs::CHECK, "Copied") }
+        else { Button::icon_text(glyphs::COPY, label) }
+    }
 }
 
 enum RunOutput {
@@ -72,6 +104,7 @@ pub struct State {
     pub(crate) confirm_delete: Option<String>,
     pub(crate) renaming: Option<String>,
     pub(crate) editor: Editor,
+    pub(crate) example_undo_hint: bool,
     pub(crate) examples: Vec<Example>,
     pub(crate) task: Task,
     pub(crate) info: Option<ModelInfo>,
@@ -182,7 +215,7 @@ impl HwachaApp {
         let layout = DockLayout::from_node(DockNode::row(0.4, DockNode::tabs([Tab::Model]), DockNode::tabs(right)));
         let mut st = State {
             runner: Runner::new(egui), store, settings, project: None, projects: vec![], confirm_delete: None, renaming: None,
-            editor: Editor::default(), examples: project::examples(), task: Task::TimeCourse, info: None, status: ModelStatus::Empty,
+            editor: Editor::default(), example_undo_hint: false, examples: project::examples(), task: Task::TimeCourse, info: None, status: ModelStatus::Empty,
             load_job: None, load_due: None, run_after_load: None, run: None, rerun: None, run_ms: None, run_error: None, progress: None, outcome: None,
             steady: None, stochastic: None, continuation: None, fields: HashMap::new(), var_filter: String::new(), var_group: 1, slider_filter: String::new(),
             add_slider: String::new(), decimals: 4, proposal: None, workspaces, ws_view: None,
@@ -414,10 +447,6 @@ impl State {
     pub(crate) fn error(&self, title: &str, e: impl Into<String>) {
         Toast::new(title).tone(BadgeTone::Danger).description(e).persistent().show(&self.runner.egui);
     }
-    pub(crate) fn toast(&self, title: &str, desc: Option<&str>) {
-        let t = Toast::new(title).tone(BadgeTone::Ok);
-        match desc { Some(d) => t.description(d), None => t }.show(&self.runner.egui);
-    }
 
     fn refresh_projects(&mut self) { self.projects = self.store.list(); }
 
@@ -459,6 +488,7 @@ impl State {
 
     /// The editor text changed: reload the model shortly (debounced while typing).
     pub(crate) fn model_changed(&mut self, delay: f64) {
+        if std::mem::take(&mut self.example_undo_hint) { self.runner.egui.request_repaint(); }
         self.continuation = None;
         self.run_after_load = None;
         let now = self.runner.egui.input(|i| i.time);
@@ -504,10 +534,11 @@ impl State {
         for (mut job, path) in std::mem::take(&mut self.exports) {
             match job.take() {
                 None => self.exports.push((job, path)),
-                Some(r) => match r.and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
-                    Ok(()) => self.toast("Saved", path.to_str()),
-                    Err(e) => self.error("Export failed", e),
-                },
+                Some(r) => {
+                    if let Err(e) = r.and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+                        self.error("Export failed", e);
+                    }
+                }
             }
         }
         if now - self.last_save_check > 1.0 {
@@ -725,11 +756,11 @@ impl State {
                     save_file(self, "CSV", &["csv"], "results.csv", || Ok(body.into_bytes()));
                 }
             }
-            Action::ExportPng | Action::CopyPng => {
+            Action::ExportPng | Action::CopyPng(_) => {
                 // no path: copy to the clipboard
-                let path = if a == Action::CopyPng { None } else {
+                let (path, feedback) = if let Action::CopyPng(feedback) = a { (None, Some(feedback)) } else {
                     let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("plot.png").save_file() else { return };
-                    Some(p)
+                    (Some(p), None)
                 };
                 let (ctx, r) = (self.runner.egui.clone(), self.plot_rect);
                 let ppp = ctx.pixels_per_point();
@@ -739,16 +770,14 @@ impl State {
                     let (w, h) = (((r.width() * ppp) as usize).min(img.size[0] - x0), ((r.height() * ppp) as usize).min(img.size[1] - y0));
                     let Some(path) = path else {
                         ctx.copy_image(img.region_by_pixels([x0, y0], [w, h]));
-                        Toast::new("Plot copied as PNG").tone(BadgeTone::Ok).show(&ctx);
-                        return ctx.request_repaint();
+                        if let Some(feedback) = feedback { feedback.copied(&ctx); }
+                        return;
                     };
                     let mut buf = image::RgbaImage::new(w as u32, h as u32);
                     for y in 0..h { for x in 0..w { buf.put_pixel(x as u32, y as u32, image::Rgba(img.pixels[(y0 + y) * img.size[0] + x0 + x].to_array())); } }
-                    let t = match buf.save(&path) {
-                        Ok(()) => Toast::new("Plot saved").tone(BadgeTone::Ok).description(path.display().to_string()),
-                        Err(e) => Toast::new("Plot not saved").tone(BadgeTone::Danger).description(e.to_string()).persistent(),
-                    };
-                    t.show(&ctx);
+                    if let Err(e) = buf.save(&path) {
+                        Toast::new("Plot not saved").tone(BadgeTone::Danger).description(e.to_string()).persistent().show(&ctx);
+                    }
                     ctx.request_repaint();
                 });
             }
@@ -780,7 +809,8 @@ impl State {
                     // the ODE integrator and the steady-state solver have no cancel point: abandon, discard the result
                     Some(r) if matches!(r.task, Task::Steady | Task::TimeCourse) => {
                         self.run = None;
-                        self.toast("Run abandoned", Some("A deterministic run cannot be interrupted; it finishes in the background and its result is discarded."));
+                        Toast::new("Run abandoned").tone(BadgeTone::Ok)
+                            .description("A deterministic run cannot be interrupted; it finishes in the background and its result is discarded.").show(&self.runner.egui);
                     }
                     Some(r) => r.job.cancel(),
                     None => {}
@@ -799,7 +829,7 @@ impl State {
             Action::LoadExample(i) => {
                 let ex = &self.examples[i];
                 let text = match ex.model() { Ok(t) => t, Err(e) => return self.error("Failed to load example", e) };
-                let (name, preset, x) = (ex.name.clone(), ex.preset, ex.x_axis);
+                let (preset, x) = (ex.preset, ex.x_axis);
                 let replaced = self.editor.text != text;
                 self.editor.replace(text);
                 if let Some(p) = &mut self.project {
@@ -813,8 +843,9 @@ impl State {
                 self.discard_run();
                 (self.outcome, self.steady, self.stochastic) = (None, None, None);
                 self.model_changed(0.0);
+                self.example_undo_hint = replaced;
                 layout.activate(&Tab::Model);
-                if replaced { self.toast(&format!("Loaded {name}. It replaced this project's model."), Some("Press ⌘Z in the editor to bring your model back.")); }
+                self.runner.egui.request_repaint();
                 // loading is not running (#7); with the preference on, run the panel in use, never a fixed time course (#26)
                 if self.settings.auto_simulate { self.start(self.task); }
             }
@@ -868,9 +899,8 @@ impl State {
             }
             Action::AddExample => {
                 let name = self.project.as_ref().map_or("Model".into(), |p| p.name.clone());
-                match self.store.add_example(&name, &self.editor.text) {
-                    Ok(p) => self.toast(&format!("Added {} to your examples.", p.file_name().unwrap_or_default().to_string_lossy()), Some("Find it under File > Examples > User.")),
-                    Err(e) => self.error("Could not add the example", e.to_string()),
+                if let Err(e) = self.store.add_example(&name, &self.editor.text) {
+                    self.error("Could not add the example", e.to_string());
                 }
             }
         }
@@ -1360,9 +1390,8 @@ pub(crate) fn range_for(v: f64) -> (f64, f64) {
 
 pub(crate) fn save_file(st: &State, kind: &str, ext: &[&str], name: &str, body: impl FnOnce() -> Result<Vec<u8>, String>) {
     let Some(path) = rfd::FileDialog::new().add_filter(kind, ext).set_file_name(name).save_file() else { return };
-    match body().and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
-        Ok(()) => st.toast("Saved", path.to_str()),
-        Err(e) => st.error("Not saved", e),
+    if let Err(e) = body().and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+        st.error("Not saved", e);
     }
 }
 

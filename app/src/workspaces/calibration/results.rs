@@ -1,9 +1,10 @@
 //! Calibrate's Results tab (FMX 6.5, 11.2): export, profile likelihood and bootstrap, the fit's status, the fitted
 //! table, the correlation grid and a copyable report.
 use super::{Calibrate, f, muted, named, parse_num, s};
+use crate::app::CopyFeedback;
 use crate::workspaces::{AppCtx, num};
 use egui::{RichText, Role};
-use elegance::{Badge, BadgeTone, Button, Callout, CalloutTone, Select, TextInput, Theme};
+use elegance::{Badge, BadgeTone, Button, Callout, CalloutTone, Select, TextInput, Theme, glyphs};
 use hwacha_engine::serde_json::{self, Value, json};
 
 /// Why a stale result's actions are off.
@@ -26,7 +27,7 @@ pub(super) fn show(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &mut AppCtx) {
         actions(c, ui, ctx, &r);
         uncertainty(c, ui, ctx);
         ui.add_space(4.0);
-        report(c, ui, ctx, &r);
+        report(c, ui, &r);
     });
 }
 
@@ -93,7 +94,7 @@ fn uncertainty(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &mut AppCtx) {
 /// A replicate count: a whole number, 1 or more.
 fn whole(t: &str) -> Option<f64> { parse_num(t).filter(|n| *n >= 1.0 && n.fract() == 0.0) }
 
-fn report(c: &Calibrate, ui: &mut egui::Ui, ctx: &AppCtx, r: &Value) {
+fn report(c: &Calibrate, ui: &mut egui::Ui, r: &Value) {
     let status = s(&r["status"]);
     let (tone, title) = match status.as_str() {
         "converged" => (CalloutTone::Success, "Converged"),
@@ -130,7 +131,12 @@ fn report(c: &Calibrate, ui: &mut egui::Ui, ctx: &AppCtx, r: &Value) {
     let text = report_text(c, r);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Report").strong());
-        if ui.add(Button::new("Copy").outline()).on_hover_text("Copy the report as text").clicked() { ui.ctx().copy_text(text.clone()); ctx.toast("Report copied"); }
+        let copy = CopyFeedback::new(ui, "fit_report");
+        let button = if copy.visible(ui) { Button::icon_text(glyphs::CHECK, "Copied") } else { Button::new("Copy") };
+        if ui.add(button.outline()).on_hover_text("Copy the report as text").clicked() {
+            ui.ctx().copy_text(text.clone());
+            copy.copied(ui.ctx());
+        }
     });
     ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true).extend());
 }

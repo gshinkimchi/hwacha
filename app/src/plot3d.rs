@@ -4,6 +4,7 @@
 //! scroll or pinch to zoom, double-click-drag / right-drag / middle-drag / Shift-drag to move,
 //! double-click or Reset view to go back. Projected geometry is cached and only
 //! recomputed when the data, view or canvas size changes.
+use crate::app::CopyFeedback;
 use crate::sim::Table;
 use crate::workspaces::{Series, color_of, num};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -44,7 +45,12 @@ pub enum Source<'a> {
 
 /// What the caller does after drawing: the canvas rect (exports crop to it) and the export button pressed, if any:
 /// "png", "pdf" or "copy" (PNG to the clipboard); and the X, Y, Z variables when a trajectory is drawn.
-pub struct Shown { pub rect: Rect, pub export: Option<&'static str>, pub traj: Option<[String; 3]> }
+pub struct Shown {
+    pub rect: Rect,
+    pub export: Option<&'static str>,
+    pub traj: Option<[String; 3]>,
+    pub(crate) copy_feedback: CopyFeedback,
+}
 
 /// (X, Y, Z) of every row where all three are finite; a missing column gives no points.
 pub fn path(t: &Table, names: &[String; 3]) -> Vec<[f64; 3]> {
@@ -103,6 +109,7 @@ pub fn tab(ui: &mut egui::Ui, src: Source) -> Option<Shown> {
     let mut st: St = ui.data(|d| d.get_temp(id(which))).unwrap_or_default();
     let pal = Theme::current(ui.ctx()).palette;
     let mut export = None;
+    let copy_feedback = CopyFeedback::new(ui, ("plot3d_png", which));
     ui.horizontal_wrapped(|ui| {
         if which == "lines" { st.on = true; } else {
             let mut i = st.on as usize;
@@ -131,9 +138,11 @@ pub fn tab(ui: &mut egui::Ui, src: Source) -> Option<Shown> {
         }
         if ui.add(egui::Button::new("Reset view").min_size(vec2(0.0, H))).on_hover_text("Back to the starting angle, zoom and position (or double-click the plot)").clicked() { st.view = st.view.reset(); }
         if ui.add(egui::Button::new("Box").selected(st.view.boxed).min_size(vec2(0.0, H))).on_hover_text("Show or hide the box outline around the plot").clicked() { st.view.boxed ^= true; }
-        for (label, k) in [("Export PNG", "png"), ("Export PDF", "pdf"), ("Copy PNG", "copy")] {
+        for (label, k) in [("Export PNG", "png"), ("Export PDF", "pdf")] {
             if ui.add(egui::Button::new(label).min_size(vec2(0.0, H))).clicked() { export = Some(k); }
         }
+        let button = if copy_feedback.visible(ui) { "✓ Copied" } else { "Copy PNG" };
+        if ui.add(egui::Button::new(button).min_size(vec2(0.0, H))).clicked() { export = Some("copy"); }
         ui.add(egui::Label::new(egui::RichText::new("Drag to rotate. Scroll or pinch to zoom. Double-click-drag or right-drag to move.").color(pal.text_muted)).truncate());
     });
     if !st.on { ui.data_mut(|d| d.insert_temp(id(which), st)); return None; }
@@ -214,11 +223,11 @@ pub fn tab(ui: &mut egui::Ui, src: Source) -> Option<Shown> {
     if let Some(e) = empty {
         painter.text(rect.center(), Align2::CENTER_CENTER, e, FontId::proportional(13.0), plot_pal.text_muted);
         ui.data_mut(|d| d.insert_temp(id(which), st));
-        return Some(Shown { rect, export, traj });
+        return Some(Shown { rect, export, traj, copy_feedback });
     }
     draw(ui, &painter, rect, &mut st, &src, m, &title, resp.hover_pos());
     ui.data_mut(|d| d.insert_temp(id(which), st));
-    Some(Shown { rect, export, traj })
+    Some(Shown { rect, export, traj, copy_feedback })
 }
 
 /// Axis description: either numeric (min, max) or category names.

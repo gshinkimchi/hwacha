@@ -214,4 +214,9 @@ fn chat_resize_follows_pointer() {
     h.step();
     let copied = h.output().platform_output.commands.iter().find_map(|c| match c { egui::OutputCommand::CopyText(t) => Some(t.clone()), _ => None });
     assert_eq!(copied.as_deref(), Some("## You\n\nHello\n\n## Assistant\n\nHi there.\n\n"));
+    h.step();
+    assert!(h.query_by_label("Copied").is_some());
+    assert!(h.query_by_label("Chat copied as Markdown").is_none());
+    h.run_steps(8);
+    assert!(h.query_by_label("Copy chat as Markdown").is_some());
 }

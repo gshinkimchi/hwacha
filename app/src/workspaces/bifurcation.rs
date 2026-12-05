@@ -202,9 +202,8 @@ impl Bifurcation {
 
     fn save(&self, ctx: &AppCtx, kind: &str, ext: &str, name: &str, body: String) {
         let Some(path) = rfd::FileDialog::new().add_filter(kind, &[ext]).set_file_name(name).save_file() else { return };
-        match std::fs::write(&path, body) {
-            Ok(()) => ctx.toast(format!("Saved {}", path.display())),
-            Err(e) => ctx.error(format!("Not saved: {e}")),
+        if let Err(e) = std::fs::write(&path, body) {
+            ctx.error(format!("Not saved: {e}"));
         }
     }
 

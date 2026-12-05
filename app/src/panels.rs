@@ -1,5 +1,5 @@
 //! Task panel (left), Model tab (editor + sliders) and the Results tabs.
-use crate::app::{Action, ModelStatus, NumField, State, Task, ago, range_for, save_file};
+use crate::app::{Action, CopyFeedback, ModelStatus, NumField, State, Task, ago, range_for, save_file};
 use crate::sim::{self, Outcome};
 use crate::workspaces::stochastic;
 use crate::workspaces::{self, Series, num};
@@ -641,6 +641,10 @@ impl State {
                 });
             });
         }
+        if self.example_undo_hint {
+            let undo = ui.ctx().format_shortcut(&crate::editor::UNDO);
+            ui.label(RichText::new(format!("Example loaded. {undo} brings your model back.")).small().color(pal.text_muted));
+        }
         let err = if let ModelStatus::Error(e) = &self.status { Some(e.clone()) } else { None };
         if let Some(e) = &err {
             let line = sim::error_line(e);
@@ -832,7 +836,10 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             if ui.add(Button::icon_text(glyphs::FILE_IMAGE, "Export PNG").outline()).clicked() { self.push(Action::ExportPng); }
             if ui.add(Button::icon_text(glyphs::FILE_IMAGE, "Export PDF").outline()).on_hover_text("Vector PDF, for publication").clicked() { self.push(Action::ExportPdf); }
-            if ui.add(Button::icon_text(glyphs::COPY, "Copy PNG").outline()).on_hover_text("Copy the plot to the clipboard as an image").clicked() { self.push(Action::CopyPng); }
+            let copy = CopyFeedback::new(ui, "plot_png");
+            if ui.add(copy.button(ui, "Copy PNG").outline()).on_hover_text("Copy the plot to the clipboard as an image").clicked() {
+                self.push(Action::CopyPng(copy));
+            }
             if ui.add(Button::icon_text(glyphs::DOWNLOAD, "Export CSV").outline()).clicked() { self.push(Action::ExportCsv); }
             workspaces::reset_view_button(ui);
             graph_options_button(ui, "results_plot");
@@ -901,7 +908,7 @@ impl State {
         let traj = table.map(|t| (t, opts.as_slice()));
         let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Lines { x: &x, z, series: &series, traj }) else { return };
         self.plot_rect = r.rect;
-        if let Some(k) = r.export { self.push(plot_action(k)); }
+        if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
         // a newly chosen variable the run did not keep (unticked in Y Axis): run again with it (request() adds self.traj)
         if !stochastic && r.traj != self.traj {
             let missing = r.traj.as_ref().is_some_and(|n| self.outcome.as_ref().and_then(Outcome::table).is_some_and(|t| n.iter().any(|v| !t.columns.contains(v))));
@@ -953,10 +960,12 @@ impl State {
             self.text_sel.retain(|&i| i < t.rows.len()); // a new run may have fewer rows
             if ui.add(Button::new("Select all").outline()).clicked() { self.text_sel = (0..t.rows.len()).collect(); }
             let copy_key = ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-            if ui.add(Button::icon_text(glyphs::COPY, "Copy").outline()).on_hover_text("Copy the selected rows, or all, as tab-separated text (⌘C)").clicked() || copy_key {
+            let copy = CopyFeedback::new(ui, "text_rows");
+            let clicked = ui.add(copy.button(ui, "Copy").outline()).on_hover_text("Copy the selected rows, or all, as tab-separated text (⌘C)").clicked();
+            if clicked || copy_key {
                 let sel = &self.text_sel;
                 ui.ctx().copy_text(sim::tsv(&t.columns, t.rows.iter().enumerate().filter(|(i, _)| sel.is_empty() || sel.contains(i)).map(|(_, r)| r)));
-                self.toast(if sel.is_empty() { "All rows copied" } else { "Selected rows copied" }, None);
+                if clicked { copy.copied(ui.ctx()); }
             }
         });
         // click selects, shift-click a range, ⌘-click toggles
@@ -982,7 +991,11 @@ impl State {
             Some(Ok(b)) => String::from_utf8_lossy(b).into_owned(),
         };
         ui.horizontal(|ui| {
-            if ui.add(Button::icon_text(glyphs::COPY, "Copy").outline()).clicked() { ui.ctx().copy_text(text.clone()); self.toast("Python script copied", None); }
+            let copy = CopyFeedback::new(ui, "python_script");
+            if ui.add(copy.button(ui, "Copy").outline()).clicked() {
+                ui.ctx().copy_text(text.clone());
+                copy.copied(ui.ctx());
+            }
             if ui.add(Button::icon_text(glyphs::DOWNLOAD, "Save .py").outline()).clicked() { self.push(Action::Export("python")); }
             ui.label(RichText::new("For your own Python with tellurium. Hwacha does not run it.").small().color(Theme::current(ui.ctx()).palette.text_muted));
         });
@@ -995,7 +1008,11 @@ impl State {
         if self.run.as_ref().is_some_and(|r| r.task == Task::Steady) { ui.spinner(); }
         if let Some((Task::Steady, e)) = &self.run_error { Callout::new(CalloutTone::Danger).title("Run failed").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {}); }
         let Some(ss) = self.steady.clone() else { return Self::empty(ui, "No steady state yet. Open Steady and press Compute (⌘↵).") };
-        if let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Steady(&ss)) { self.plot_rect = r.rect; if let Some(k) = r.export { self.push(plot_action(k)); } return; }
+        if let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Steady(&ss)) {
+            self.plot_rect = r.rect;
+            if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
+            return;
+        }
         let pal = Theme::current(ui.ctx()).palette;
         ui.horizontal(|ui| {
             let mut d = self.decimals as u32;
@@ -1018,8 +1035,8 @@ impl State {
                     let (sel_id, active_id) = (egui::Id::unique(("ss_sel", title)), egui::Id::unique("ss_active"));
                     let (mut sel, mut anchor): (Vec<usize>, usize) = ui.data(|d| d.get_temp(sel_id)).unwrap_or_default();
                     sel.retain(|&i| i < m.rows.len());
-                    let mut copy = false;
-                    ui.horizontal(|ui| {
+                    let copy = CopyFeedback::new(ui, ("steady_rows", title));
+                    let clicked = ui.horizontal(|ui| {
                         if ui.add(Button::icon_text(glyphs::DOWNLOAD, "CSV").outline()).on_hover_text(format!("Download {title} as CSV")).clicked() {
                             let cols: Vec<String> = std::iter::once(if corner.is_empty() { String::new() } else { corner.to_string() }).chain(m.columns.iter().cloned()).collect();
                             let mut body = sim::csv(&cols, &[]);
@@ -1030,15 +1047,15 @@ impl State {
                             sel = (0..m.rows.len()).collect();
                             ui.data_mut(|d| d.insert_temp(active_id, title));
                         }
-                        copy = ui.add(Button::icon_text(glyphs::COPY, "Copy").outline())
-                            .on_hover_text("Copy the selected rows (or the whole table) with headers, tab separated, for Excel or Numbers (⌘C)").clicked();
-                    });
+                        ui.add(copy.button(ui, "Copy").outline())
+                            .on_hover_text("Copy the selected rows (or the whole table) with headers, tab separated, for Excel or Numbers (⌘C)").clicked()
+                    }).inner;
                     let active = ui.data(|d| d.get_temp::<&str>(active_id)) == Some(title);
-                    copy |= active && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-                    if copy {
+                    let copy_key = active && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+                    if clicked || copy_key {
                         let rows: Vec<usize> = if sel.is_empty() { (0..m.rows.len()).collect() } else { sel.clone() };
                         ui.ctx().copy_text(tsv(corner, m, &rows));
-                        self.toast(&format!("{title}: {} rows copied", rows.len()), None);
+                        if clicked { copy.copied(ui.ctx()); }
                     }
                     egui::ScrollArea::horizontal().id_salt(title).show(ui, |ui| {
                         egui::Grid::new(("grid", title)).striped(true).spacing([14.0, 2.0]).show(ui, |ui| {
@@ -1088,4 +1105,6 @@ fn steady_tsv() {
 }
 
 /// A 3D view's export button to its action.
-fn plot_action(k: &str) -> Action { match k { "pdf" => Action::ExportPdf, "copy" => Action::CopyPng, _ => Action::ExportPng } }
+fn plot_action(k: &str, copy: CopyFeedback) -> Action {
+    match k { "pdf" => Action::ExportPdf, "copy" => Action::CopyPng(copy), _ => Action::ExportPng }
+}

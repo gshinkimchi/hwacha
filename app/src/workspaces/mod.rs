@@ -13,7 +13,7 @@
 //!
 //! [`AppCtx`] is all a workspace sees of the app: the model text, model proposals (shown to the
 //! user as a diff to apply, never applied silently), background engine jobs, the theme,
-//! toasts, and [`plot`] for charts that match the Results plot.
+//! error toasts, and [`plot`] for charts that match the Results plot.
 //!
 //! ```no_run
 //! use hwacha::workspaces::{AppCtx, Job, Series, Workspace, plot};
@@ -33,7 +33,7 @@
 //!             for p in job.progress.try_iter() { ui.label(p.to_string()); }
 //!             if ui.button("Stop").clicked() { job.cancel(); }
 //!             match job.take() {
-//!                 Some(Ok(v)) => { ctx.toast(format!("Done: {v}")); self.job = None; }
+//!                 Some(Ok(v)) => { ui.label(format!("Done: {v}")); self.job = None; }
 //!                 Some(Err(e)) => { ctx.error(e); self.job = None; }   // engine text, verbatim
 //!                 None => { ui.spinner(); }
 //!             }
@@ -136,7 +136,6 @@ impl AppCtx<'_> {
     pub fn theme(&self) -> &Theme { self.theme }
     /// Bring the Model editor to the front, focused.
     pub fn edit_model(&mut self) { self.edit_model = true; }
-    pub fn toast(&self, text: impl Into<String>) { Toast::new(text).tone(BadgeTone::Ok).show(&self.runner.egui) }
     /// An error toast that stays until dismissed; pass engine errors unchanged.
     pub fn error(&self, text: impl Into<String>) {
         Toast::new("Error").tone(BadgeTone::Danger).description(text).persistent().show(&self.runner.egui)

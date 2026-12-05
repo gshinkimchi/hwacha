@@ -7,6 +7,7 @@
 //! "Apply to model" goes through [`AppCtx::propose_model`], so nothing ever applies itself.
 //! API keys live only in this struct (memory), as in the React app; they are never written anywhere.
 use super::{AppCtx, Job};
+use crate::app::CopyFeedback;
 use elegance::{glyphs, Accent, BadgeTone, Badge, Button, Callout, CalloutTone, Card, Checkbox,
                CollapsingSection, ProgressBar, Select, Spinner, Switch, TextInput};
 use hwacha_engine::serde_json::{json, Value};
@@ -271,9 +272,8 @@ impl Assistant {
     /// AI's folder is temporary; a figure that cannot be copied keeps its absolute path.
     fn export(&self, ctx: &AppCtx) {
         let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name("chat.md").save_file() else { return };
-        match std::fs::write(&path, self.markdown(Some(&path))) {
-            Ok(()) => ctx.toast(format!("Chat saved to {}", path.display())),
-            Err(e) => ctx.error(format!("The chat could not be saved: {e}")),
+        if let Err(e) = std::fs::write(&path, self.markdown(Some(&path))) {
+            ctx.error(format!("The chat could not be saved: {e}"));
         }
     }
 
@@ -585,9 +585,15 @@ impl Assistant {
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if icon_button(ui, glyphs::DOWNLOAD, "Export chat as Markdown", p.text_muted, true).clicked() { self.export(ctx); }
-                        if icon_button(ui, glyphs::COPY, "Copy chat as Markdown", p.text_muted, true).clicked() {
+                        let copy = CopyFeedback::new(ui, "chat_markdown");
+                        let button = if copy.visible(ui) {
+                            ui.add(Button::icon_text(glyphs::CHECK, "Copied").outline()).on_hover_text("Copy chat as Markdown")
+                        } else {
+                            icon_button(ui, glyphs::COPY, "Copy chat as Markdown", p.text_muted, true)
+                        };
+                        if button.clicked() {
                             ui.ctx().copy_text(self.markdown(None));
-                            ctx.toast("Chat copied as Markdown");
+                            copy.copied(ui.ctx());
                         }
                     });
                     egui::ScrollArea::vertical().id_salt("ai_transcript").auto_shrink([false, true]).stick_to_bottom(true)

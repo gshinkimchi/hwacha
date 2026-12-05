@@ -56,8 +56,22 @@ fn time_course_matches_closed_form() {
 fn example_runs_and_steady_state() {
     let mut h = harness("example", false);
     settle(&mut h);
+    let original = h.state().editor_text().to_owned();
+    let hint = "Example loaded.";
     h.state_mut().load_example("Simple Three Step Pathway");
     settle(&mut h);
+    assert!(h.query_by_label_contains(hint).is_some());
+    assert!(h.query_by_label_contains("It replaced this project's model.").is_none());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    settle(&mut h);
+    assert_eq!(h.state().editor_text(), original);
+    assert!(h.query_by_label_contains(hint).is_none());
+    h.state_mut().load_example("Simple Three Step Pathway");
+    settle(&mut h);
+    assert!(h.query_by_label_contains(hint).is_some());
+    h.state_mut().load_example("Simple Three Step Pathway");
+    settle(&mut h);
+    assert!(h.query_by_label_contains(hint).is_none());
     h.state_mut().run_task(Task::TimeCourse);
     settle(&mut h);
     assert!(!h.state().plotted().is_empty(), "{:?}", h.state().run_error());
@@ -644,6 +658,12 @@ fn text_view_size_spin() {
         h.output().platform_output.commands.iter().find_map(|c| match c { egui::OutputCommand::CopyText(t) => Some(t.clone()), _ => None })
     }).expect("Copy put text on the clipboard");
     assert!(copied.starts_with("time\t") && copied.lines().count() == 2, "{copied:?}");
+    h.step();
+    assert!(h.query_by_label("Copied").is_some());
+    assert!(h.query_by_label("Selected rows copied").is_none());
+    h.run_steps(8);
+    assert!(h.query_by_label("Copied").is_none());
+    assert!(h.query_by_label("Copy").is_some());
 }
 
 /// #35: a bad number in End Time is refused with a message that stays until the value is fixed.

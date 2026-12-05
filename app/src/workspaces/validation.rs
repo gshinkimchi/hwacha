@@ -127,9 +127,8 @@ impl Validate {
         let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("validation.json").save_file() else { return };
         let ordered: Vec<&Value> = self.tools.iter().filter_map(|t| self.report(s(t, "id"))).collect();
         let body = serde_json::to_string_pretty(&json!({"reports": ordered})).unwrap_or_default();
-        match std::fs::write(&path, body) {
-            Ok(()) => ctx.toast(format!("Saved {}", path.display())),
-            Err(e) => ctx.error(format!("Not saved: {e}")),
+        if let Err(e) = std::fs::write(&path, body) {
+            ctx.error(format!("Not saved: {e}"));
         }
     }
 

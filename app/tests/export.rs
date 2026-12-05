@@ -220,6 +220,10 @@ fn copy_png_puts_an_image_on_the_clipboard() {
     let [width, height] = image.size;
     assert!((201..1360).contains(&width) && (101..860).contains(&height), "copied {:?}", image.size);
     assert_eq!(image.pixels[0], egui::Color32::from_rgb(17, 34, 51));
+    assert!(h.query_by_label("Copied").is_some());
+    assert!(h.query_by_label("Plot copied as PNG").is_none());
+    h.run_steps(8);
+    assert!(h.query_by_label("Copy PNG").is_some());
 }
 
 #[test]
