@@ -136,10 +136,10 @@ fn analyze_retains_results_and_persists_settings() {
     h.get_by_label("Automatic").click();
     h.run_steps(2);
     for (label, value) in [("From", "0.02"), ("To", "200"), ("Points", "400")] {
-        h.get_by_label(label).click();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
         h.step();
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-        h.get_by_label(label).type_text(value);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(value);
         h.step();
     }
     h.run_steps(3);
