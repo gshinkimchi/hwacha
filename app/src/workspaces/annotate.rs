@@ -850,6 +850,47 @@ impl Annotate {
 }
 
 impl Workspace for Annotate {
+    fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &Value) -> Result<Option<Value>, String> {
+        use serde_json::json;
+        self.reload(ctx.antimony());
+        let review = self.review.as_ref().ok_or("Annotation review is unavailable.")?.as_ref().map_err(Clone::clone)?;
+        let suggestions = self.suggestions.as_ref().ok_or("Annotation suggestions are unavailable.")?.as_ref().map_err(Clone::clone)?;
+        let pack = suggestions::pack()?;
+        match action {
+            "run" => {
+                let elements = review.elements.iter().map(|element| {
+                    let row = suggestions.row(&element.id);
+                    let choices = row.choices.iter().filter_map(|choice| choice.key(pack)).collect::<Vec<_>>();
+                    json!({"id": element.id, "name": element.name, "suggestions": choices,
+                        "annotations": element.annotation.terms.iter().map(|term| &term.uri).collect::<Vec<_>>()})
+                }).collect::<Vec<_>>();
+                Ok(Some(json!({"elements": elements})))
+            }
+            "apply" => {
+                let ids: Option<Vec<String>> = crate::bridge_actions::read(&args["ids"])?;
+                let mut model = ctx.antimony().to_owned();
+                let mut applied = Vec::new();
+                let eligible = |element: &Element| !identified(&element.annotation)
+                    && suggestions.row(&element.id).choices.first().is_some();
+                for id in ids.iter().flatten() {
+                    if !review.elements.iter().any(|element| element.id == *id && eligible(element)) {
+                        return Err(format!("No annotation suggestion for {id:?}."));
+                    }
+                }
+                for element in review.elements.iter().filter(|element| eligible(element)
+                    && ids.as_ref().is_none_or(|ids| ids.contains(&element.id)))
+                {
+                    let choice = suggestions.row(&element.id).choices[0];
+                    model = Review::edit(&model, &Subject::Element(element.id.clone()), |annotation| choice.accept(pack, annotation))?;
+                    applied.push(&element.id);
+                }
+                if !applied.is_empty() { ctx.model_edit = Some(ModelEdit::Replace(model.clone())); }
+                Ok(Some(json!({"antimony": model, "applied": applied})))
+            }
+            _ => Err(format!("Unknown annotation action {action:?}.")),
+        }
+    }
+
     fn name(&self) -> &'static str {
         "annotate"
     }

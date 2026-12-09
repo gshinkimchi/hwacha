@@ -59,7 +59,7 @@ pub fn path(t: &Table, names: &[String; 3]) -> Vec<[f64; 3]> {
 }
 
 /// Default trajectory axes: the first three non-time variables offered (time fills in for models with fewer).
-fn default_xyz(opts: &[String]) -> [String; 3] {
+pub(crate) fn default_xyz(opts: &[String]) -> [String; 3] {
     let mut c: Vec<&String> = opts.iter().filter(|c| *c != "time").chain(opts.iter().filter(|c| *c == "time")).take(3).collect();
     while c.len() < 3 { c.push(c.last().copied().unwrap_or(&opts[0])); }
     [c[0].clone(), c[1].clone(), c[2].clone()]
@@ -90,6 +90,15 @@ struct Geo { lines: Vec<(usize, Vec<Pos2>)>, bars: Vec<Bar> }
 struct Bar { faces: Vec<([Pos2; 4], Color32)>, r: usize, c: usize }
 
 fn id(which: &str) -> egui::Id { egui::Id::unique(("plot3d", which)) }
+
+pub(crate) fn set_trajectory(ctx: &egui::Context, axes: Option<[String; 3]>) {
+    ctx.data_mut(|data| {
+        let mut state = data.get_temp::<St>(id("lines")).unwrap_or_default();
+        state.traj = axes.is_some();
+        if let Some(axes) = axes { state.xyz = axes; }
+        data.insert_temp(id("lines"), state);
+    });
+}
 
 /// Projected points of the last drawn 3D view ("lines" or "bars"); for tests.
 pub fn geometry(ctx: &egui::Context, which: &str) -> Vec<Pos2> {

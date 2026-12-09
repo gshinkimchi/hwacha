@@ -223,3 +223,125 @@ fn click_unknown_label() {
     assert!(error.contains("Steady"), "{error}");
     assert!(error.contains("Closest labels"), "{error}");
 }
+
+#[test]
+fn calibrate_import_run_apply() {
+    let mut window = Window::new("calibration");
+    let model = "model decay()\nJ1: X -> ; k * X;\nX = 10; k = 0.3;\nend";
+    assert_eq!(
+        window.invoke("model.set", json!({"antimony": model}))["ok"],
+        true
+    );
+    let imported = window.invoke(
+        "calibrate.import",
+        json!({
+            "name": "decay.csv",
+            "csv": "time,X\n0,10\n1,6.0653066\n2,3.6787944\n3,2.2313016\n4,1.3533528\n",
+        }),
+    );
+    let id = &imported["experiment"]["id"];
+    window.invoke("calibrate.data", json!({"id": id, "mapping": {"X": "X"}}));
+    window.invoke(
+        "calibrate.parameters",
+        json!({"parameters":[{"id":"k","fit":true,"lower":0.1,"upper":1.0,"value":0.3}]}),
+    );
+    let fit = window.invoke("calibrate.run", json!({"preset": "Quick"}));
+    let estimate = fit["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "k")
+        .unwrap()["estimate"]
+        .as_f64()
+        .unwrap();
+    assert!((estimate - 0.5).abs() < 0.001);
+    let applied = window.invoke("calibrate.apply", json!({}));
+    assert_ne!(applied["antimony"], model);
+    assert_eq!(
+        window.invoke("model.get", json!({}))["antimony"],
+        applied["antimony"]
+    );
+}
+
+#[test]
+fn validate_runs() {
+    let mut window = Window::new("validate");
+    window.example("Simple Three Step Pathway");
+    let id = hwacha_validation::tool_list()["tools"][0]["id"].clone();
+    let result = window.invoke("validate.run", json!({"tools": [id]}));
+    assert_eq!(result["reports"][0]["tool"], id);
+    assert!(
+        window.invoke("app.status", json!({}))["tabs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Validate"))
+    );
+}
+
+#[test]
+fn pathway_edit_apply() {
+    let mut window = Window::new("pathway");
+    window.example("Simple Three Step Pathway");
+    let original = window.invoke("model.get", json!({}));
+    let staged = window.invoke(
+        "pathway.edit",
+        json!({"ops":[{"op":"setValue","id":"k1","value":2}]}),
+    );
+    assert_eq!(staged["validation"]["verdict"], "pass", "{staged}");
+    assert_eq!(window.invoke("model.get", json!({})), original);
+    let applied = window.invoke("pathway.apply", json!({}));
+    assert_ne!(applied["antimony"], original["antimony"]);
+    assert_eq!(
+        window.invoke("model.get", json!({}))["antimony"],
+        applied["antimony"]
+    );
+}
+
+#[test]
+fn bifurcation_runs() {
+    let mut window = Window::new("bifurcation");
+    let model = "J1: -> x; k + x - x^3\nk = 0; x = 1.5\n";
+    assert_eq!(
+        window.invoke("model.set", json!({"antimony":model}))["ok"],
+        true
+    );
+    let result = window.invoke(
+        "bifurcation.run",
+        json!({"parameter":"k","min":-1,"max":1,"maxPoints":40}),
+    );
+    assert!(!result["branches"].as_array().unwrap().is_empty());
+    assert!(
+        window.invoke("app.status", json!({}))["tabs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Bifurcation"))
+    );
+}
+
+#[test]
+fn graph_options_apply() {
+    let mut window = Window::new("graph-options");
+    window.invoke(
+        "graph.options",
+        json!({"lineWidth":3.0,"grid":false,"series":{"u":{"color":"#aabbcc","dash":"dotted"}}}),
+    );
+    let project = window.harness.state_mut().project_mut().unwrap();
+    assert_eq!(project.line_width, 3.0);
+    assert!(!project.grid);
+    assert_eq!(project.colors["u"], [170, 187, 204]);
+    assert_eq!(project.line_styles["u"].dash, Some(2));
+}
+
+#[test]
+fn plot3d_trajectory_axes() {
+    let mut window = Window::new("trajectory");
+    window.example("Lorenz Attractor");
+    window.invoke("sim.timeCourse", json!({"selections":["u", "v"]}));
+    let result = window.invoke(
+        "plot3d.set",
+        json!({"mode":"trajectory","axes":["v","w","u"]}),
+    );
+    assert_eq!(result["axes"], json!(["v", "w", "u"]));
+    assert!(window.harness.state().shows(hwacha::Tab::Plot3d));
+    assert!(!hwacha::plot3d::geometry(&window.harness.ctx, "lines").is_empty());
+}

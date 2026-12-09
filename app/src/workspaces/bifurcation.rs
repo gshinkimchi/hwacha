@@ -26,6 +26,7 @@ pub struct Bifurcation {
     max_points: String,
     max_step: String,
     job: Option<Job>,
+    bridge: super::bridge::Reports,
     ran: (String, Vec<String>),
     branches: Vec<Br>,
     special: Vec<Value>,
@@ -154,6 +155,7 @@ impl Bifurcation {
     fn poll(&mut self) {
         let Some(job) = &mut self.job else { return };
         for f in job.progress.try_iter() {
+            self.bridge.progress(&f);
             let id = f["branch"].as_u64().unwrap_or(0);
             let i = match self.branches.iter().position(|b| b.id == id) {
                 Some(i) => i,
@@ -162,7 +164,9 @@ impl Bifurcation {
             self.branches[i].pts.extend(f["points"].as_array().into_iter().flatten().map(pt));
             self.special.extend(f["special"].as_array().into_iter().flatten().cloned());
         }
-        match job.take() {
+        let result = job.take();
+        if let Some(result) = &result { self.bridge.finish(result); }
+        match result {
             None => {}
             Some(Ok(v)) => {
                 self.branches = v["branches"].as_array().into_iter().flatten().map(|b| Br {
@@ -399,6 +403,31 @@ impl Bifurcation {
 }
 
 impl Workspace for Bifurcation {
+    fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &Value) -> Result<Option<Value>, String> {
+        use crate::bridge_actions::{read, required};
+        if action != "run" { return Err(format!("Unknown bifurcation action {action:?}.")); }
+        if self.job.is_some() { return Err("Bifurcation is already running.".into()); }
+        let parameter = required(args, "parameter")?;
+        let min: f64 = read(&args["min"])?;
+        let max: f64 = read(&args["max"])?;
+        let direction = match args["direction"].as_str().unwrap_or("both") {
+            "both" => 0, "+" => 1, "-" => 2, _ => return Err("Direction must be both, + or -.".into()),
+        };
+        self.param = parameter.to_owned();
+        (self.min, self.max) = (num(min), num(max));
+        self.dir = direction;
+        self.switch = args["switch"] == true;
+        self.max_step = args["maxStep"].as_f64().map(num).unwrap_or_default();
+        self.max_points = args["maxPoints"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+        self.bridge.start();
+        self.run(ctx, args.clone());
+        Ok(None)
+    }
+    fn bridge_poll(&mut self, _: &mut AppCtx, progress: &mut dyn FnMut(Value)) -> Option<Result<Value, String>> {
+        self.poll();
+        self.bridge.take(progress)
+    }
+    fn bridge_cancel(&mut self) { if let Some(job) = &self.job { job.cancel(); } }
     fn name(&self) -> &'static str { "bifurcation" }
     fn tab_label(&self) -> &str { "Bifurcation" }
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {

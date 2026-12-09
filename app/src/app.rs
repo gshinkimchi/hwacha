@@ -411,16 +411,26 @@ impl State {
 
     /// Workspace `i`'s controls (left panel) or output (its tab), with the app as it sees it.
     fn workspace(&mut self, ui: &mut egui::Ui, i: usize, controls: bool) {
-        let theme = Theme::current(ui.ctx());
-        self.drawn |= 1 << i;
         if !controls { self.splitters(ui, false); }
+        let egui = ui.ctx().clone();
+        self.with_workspace(i, &egui, |workspace, ctx| {
+            if controls { workspace.controls(ui, ctx) } else { workspace.output(ui, ctx) }
+        });
+        if !controls { self.splitters(ui, true); }
+    }
+
+    pub(crate) fn with_workspace<R>(
+        &mut self, i: usize, egui: &egui::Context, f: impl FnOnce(&mut dyn Workspace, &mut AppCtx) -> R,
+    ) -> R {
+        let theme = Theme::current(egui);
+        self.drawn |= 1 << i;
         let time_course = if self.project.is_some() { self.request() } else { Default::default() };
         let model_info = (self.status == ModelStatus::Loaded).then_some(self.info.as_ref()).flatten();
         let State { workspaces, editor, proposal, runner, project, settings, fields, .. } = self;
         let before = settings.plot_bg;
         let graph = project.as_mut();
         let mut ctx = AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course, model_info, graph, graph_settings: Some((settings, fields)), edit_model: false, model_edit: None, editor_history: editor.history(), export_sbml: false };
-        if controls { workspaces[i].controls(ui, &mut ctx) } else { workspaces[i].output(ui, &mut ctx) }
+        let result = f(workspaces[i].as_mut(), &mut ctx);
         let AppCtx { edit_model, model_edit, export_sbml, .. } = ctx;
         if settings.plot_bg != before { let _ = self.store.save_settings(settings); }
         let changed = match model_edit {
@@ -437,9 +447,9 @@ impl State {
         if export_sbml { self.push(Action::Export("sbml")); }
         if edit_model {
             self.push(Action::ShowTab(Tab::Model));
-            ui.memory_mut(|m| m.request_focus(crate::editor::Editor::id()));
+            egui.memory_mut(|m| m.request_focus(crate::editor::Editor::id()));
         }
-        if !controls { self.splitters(ui, true); }
+        result
     }
 
     /// Calibrate's splitters in the output tab `ui`: put into egui's memory from Settings before the tab draws

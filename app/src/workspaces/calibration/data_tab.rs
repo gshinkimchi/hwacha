@@ -60,7 +60,7 @@ fn datasets(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &AppCtx) {
         if ui.add(Button::new("+").outline()).on_hover_text("Import another dataset").clicked() { c.import(ctx); }
         if ui.add(Button::new("-").outline()).on_hover_text("Removes the selected dataset and its data").clicked() {
             let e = c.exps.remove(c.sel.min(c.exps.len() - 1));
-            for (_, v) in &e.cond { drop_unknown(&mut c.params, v); }
+            c.remove_condition_parameters(&e);
             c.sel = c.sel.saturating_sub(1);
         }
     });
@@ -203,8 +203,8 @@ fn experiment(c: &mut Calibrate, ui: &mut egui::Ui) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("Weighting");
-        named(ui.add(Select::new(("cal_w", sel), &mut e.weighting).options(WEIGHTINGS.map(|(v, l)| (v.to_string(), l))).width(150.0)), Role::ComboBox, "Weighting")
-            .on_hover_text("How each measurement's error is scaled. Imported value +/- error cells take precedence.");
+        if named(ui.add(Select::new(("cal_w", sel), &mut e.weighting).options(WEIGHTINGS.map(|(v, l)| (v.to_string(), l))).width(150.0)), Role::ComboBox, "Weighting")
+            .on_hover_text("How each measurement's error is scaled. Imported value +/- error cells take precedence.").changed() { c.objective = None; }
         ui.label("Multiplier");
         let m = named(ui.add(TextInput::new(&mut e.multiplier).desired_width(40.0).id_salt(("cal_mult", sel))), Role::TextInput, "Multiplier");
         if parse_num(&e.multiplier).is_some_and(|m| m > 0.0) { m.on_hover_text("Scales this experiment's weight in the fit"); }
@@ -214,6 +214,15 @@ fn experiment(c: &mut Calibrate, ui: &mut egui::Ui) {
         }
     });
     ui.label(muted(ui, summary)).on_hover_text(format!("{}: {layout} layout, time column: {}", e.file, time.as_deref().unwrap_or("none")));
+    if let Some(objective) = &c.objective { ui.label(muted(ui, format!("Fit objective: {objective}"))); }
+    if !super::is_default_transform(&e.transform) || !e.transform_undo.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(muted(ui, format!("{} rows excluded", e.transform.exclude.len())));
+            if e.transform.drop_missing { ui.label(muted(ui, "Incomplete rows omitted from fit")); }
+            if ui.add_enabled(!e.transform_undo.is_empty(), Button::new("Undo transform").outline()).clicked()
+                && let Some(previous) = e.transform_undo.pop() { e.transform = previous; }
+        });
+    }
     // the grid takes the pane's height, leaving the conditions line under it in view
     grid(e, sel, &c.targets, ui, if many { 38.0 } else { 0.0 });
     if many {

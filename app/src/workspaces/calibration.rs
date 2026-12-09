@@ -3,6 +3,7 @@
 //! (`data_tab`, `results`, `params`), on the right the fit plot over the residuals (`plots`).
 //! The engine does the parsing, mapping guesses, validation and fitting; these files only edit
 //! the problem (docs/CONTRACTS.md, Calibration) and show results.
+mod bridge_api;
 mod data_tab;
 mod params;
 mod plots;
@@ -21,9 +22,15 @@ const WEIGHTINGS: [(&str, &str); 4] = [("mean", "Relative (mean)"), ("meansq", "
 #[derive(Clone, Copy, PartialEq)]
 enum Tab { Data, Results }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ColMap { column: String, role: String, of: String, target: String, expr: String, conf: Option<f64>, reason: String, missing: u64 }
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Transform {
+    exclude: std::collections::BTreeSet<usize>,
+    drop_missing: bool,
+}
 /// One dataset. `cells` is the editable grid (the text of every body cell); `parsed` keeps the engine's reading of the file.
 /// `kind`: "time" or "dose" (the first column is then the swept quantity `dose`, one steady state per row).
 /// `on`: ticked in the dataset list, so in the fit. A `cond` value may be the id of a fitted parameter (FMX level 3, unknown).
@@ -31,11 +38,14 @@ struct ColMap { column: String, role: String, of: String, target: String, expr: 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Experiment { on: bool, id: String, file: String, parsed: Value, cells: Vec<Vec<String>>, map: Vec<ColMap>, cond: Vec<(String, String)>,
-                    #[serde(skip)] map_job: Option<Job>, kind: String, dose: String, weighting: String, multiplier: String }
+                    #[serde(skip)] map_job: Option<Job>, kind: String, dose: String, weighting: String, multiplier: String,
+                    #[serde(skip_serializing_if = "is_default_transform")] transform: Transform,
+                    #[serde(skip_serializing_if = "Vec::is_empty")] transform_undo: Vec<Transform> }
+fn is_default_transform(transform: &Transform) -> bool { *transform == Transform::default() }
 impl Default for Experiment {
     fn default() -> Self {
         Experiment { on: true, id: String::new(), file: String::new(), parsed: Value::Null, cells: vec![], map: vec![], cond: vec![], map_job: None,
-                     kind: "time".into(), dose: String::new(), weighting: "mean".into(), multiplier: "1".into() }
+                     kind: "time".into(), dose: String::new(), weighting: "mean".into(), multiplier: "1".into(), transform: Default::default(), transform_undo: vec![] }
     }
 }
 /// `by_hand`: the user chose the scale, so bound edits no longer pick it.
@@ -68,6 +78,7 @@ pub struct Calibrate {
     polish: bool,
     /// "Estimate noise per observable" (More methods): every experiment's weighting becomes `estimate`.
     estimate: bool,
+    objective: Option<String>,
     starts: String,
     sampler: String,
     seed: String,
@@ -79,6 +90,8 @@ pub struct Calibrate {
     validate: Option<Job>,
     validated: (String, Option<Value>),
     fit: Option<Job>,
+    bridge_reports: super::bridge::Reports,
+    bridge_pending: bridge_api::Pending,
     trace: Vec<[f64; 2]>,
     last: Option<Value>,
     ran: Option<Value>,
@@ -107,8 +120,8 @@ pub struct Calibrate {
 impl Default for Calibrate {
     fn default() -> Self {
         Calibrate { tab: Tab::Data, seen: None, model: 0, fit_src: [0; 2], info: None, targets: vec![], cond_keys: vec![], exps: vec![], sel: 0, parsing: vec![],
-            paste: String::new(), paste_open: false, cond_open: false, params: vec![], suggested: vec![], suggest: None, method: "lm".into(), polish: true, estimate: false,
-            starts: "20".into(), sampler: "lhs".into(), seed: "0".into(), maxiter: String::new(), tol: String::new(), population: String::new(), note: None, validate: None, validated: (String::new(), None), fit: None,
+            paste: String::new(), paste_open: false, cond_open: false, params: vec![], suggested: vec![], suggest: None, method: "lm".into(), polish: true, estimate: false, objective: None,
+            starts: "20".into(), sampler: "lhs".into(), seed: "0".into(), maxiter: String::new(), tol: String::new(), population: String::new(), note: None, validate: None, validated: (String::new(), None), fit: None, bridge_reports: Default::default(), bridge_pending: Default::default(),
             trace: vec![], last: None, ran: None, pending: None, result: None, plot_exp: String::new(),
             resid_show: Default::default(), stat: None, stat_last: None, stats: None, lower_stats: false, boot_n: "200".into(), boot_kind: "nonparametric".into(), script: None, petab: None, error: None }
     }
@@ -199,7 +212,7 @@ impl Experiment {
         let cond = e["conditions"].as_object().map_or(vec![], |c| c.iter().map(|(k, v)| (k.clone(), num(f(v)))).collect());
         let parsed = json!({"columns": cols, "rows": rows, "layout": "wide", "timeColumn": "time", "columnInfo": info, "notes": notes});
         Experiment { on: true, id: s(&e["id"]), file: "PEtab".into(), cells: cells_of(&parsed), parsed, map, cond, map_job: None, kind: "time".into(), dose: String::new(),
-                     weighting: "mean".into(), multiplier: "1".into() }
+                     weighting: "mean".into(), multiplier: "1".into(), transform: Default::default(), transform_undo: vec![] }
     }
 
     fn columns(&self) -> Vec<String> { self.parsed["columns"].as_array().into_iter().flatten().map(s).collect() }
@@ -221,10 +234,15 @@ impl Experiment {
     fn json(&self, estimate: bool) -> Value {
         let cols = self.columns();
         let x = self.indep();
-        let keep: Vec<usize> = (0..self.cells.len()).filter(|&i| x.is_some_and(|j| self.read(i, j).is_some())).collect();
+        let at = |c: &str| cols.iter().position(|x| x == c);
+        let mapped: Vec<_> = self.map.iter().filter(|m| !m.target.is_empty() && !["time", "sd", "se"].contains(&m.role.as_str()))
+            .filter_map(|m| at(&m.column)).collect();
+        let keep: Vec<usize> = (0..self.cells.len()).filter(|&i| {
+            !self.transform.exclude.contains(&i) && x.is_some_and(|j| self.read(i, j).is_some())
+                && (!self.transform.drop_missing || mapped.iter().all(|&j| self.read(i, j).is_some()))
+        }).collect();
         let num = |v: Option<f64>| v.map_or(Value::Null, |v| json!(v));
         let col = |j: usize| keep.iter().map(|&i| num(self.read(i, j).map(|c| c.0))).collect::<Vec<_>>();
-        let at = |c: &str| cols.iter().position(|x| x == c);
         let mut obs = serde_json::Map::new();
         for m in self.map.iter().filter(|m| !m.target.is_empty() && !["time", "sd", "se"].contains(&m.role.as_str())) {
             let Some(j) = at(&m.column).filter(|j| Some(*j) != x) else { continue };
@@ -248,7 +266,7 @@ impl Calibrate {
     fn problem(&self) -> Value {
         let n = |t: &str| parse_num(t).map_or(Value::Null, |v| json!(v));
         let hybrid = self.polish && params::global(&self.method);
-        json!({"experiments": self.exps.iter().filter(|e| e.on).map(|e| e.json(self.estimate)).collect::<Vec<_>>(), "parameters": self.params.iter()
+        let mut problem = json!({"experiments": self.exps.iter().filter(|e| e.on).map(|e| e.json(self.estimate)).collect::<Vec<_>>(), "parameters": self.params.iter()
                    // an unknown condition's parameter goes with its dataset: none if that dataset is unticked
                    .filter(|p| p.source != "condition" || self.exps.iter().any(|e| e.on && e.cond.iter().any(|(_, v)| *v == p.id)))
                    // a ticked dose response's swept quantity is set per row by its data: a parameter row would overwrite it
@@ -257,14 +275,23 @@ impl Calibrate {
                "method": if hybrid { "hybrid" } else { self.method.as_str() },
                "options": {"starts": parse_num(&self.starts).unwrap_or(20.0) as u64, "sampler": self.sampler, "seed": parse_num(&self.seed).unwrap_or(0.0) as u64,
                            "maxiter": n(&self.maxiter), "tol": n(&self.tol), "population": n(&self.population),
-                           "local": if hybrid { "lm" } else { "trf" }, "global": if hybrid { json!(self.method) } else { Value::Null }}})
+                           "local": if hybrid { "lm" } else { "trf" }, "global": if hybrid { json!(self.method) } else { Value::Null }}});
+        if let Some(objective) = &self.objective {
+            problem["objective"] = json!(objective);
+            if let Some(experiments) = problem["experiments"].as_array_mut() {
+                for experiment in experiments {
+                    experiment.as_object_mut().unwrap().remove("weighting");
+                }
+            }
+        }
+        problem
     }
 
     /// What blocks Run before validation: the first unreadable cell, as "<dataset> row R column C: <message>" (R from 1),
     /// or a shown run option that is not a number (empty is the default).
     fn cell_error(&self) -> Option<String> {
         let (global, multi) = (params::global(&self.method), self.method == "multistart");
-        self.exps.iter().filter(|e| e.on).find_map(|e| e.cell_errors().into_iter().next().map(|(i, j, m)| format!("{} row {} column {}: {m}", e.id, i + 1, e.columns()[j])))
+        self.exps.iter().filter(|e| e.on).find_map(|e| e.cell_errors().into_iter().find(|(i, _, _)| !e.transform.exclude.contains(i)).map(|(i, j, m)| format!("{} row {} column {}: {m}", e.id, i + 1, e.columns()[j])))
             .or_else(|| [("Max iterations", &self.maxiter, true), ("Tolerance", &self.tol, true), ("Population size", &self.population, global), ("Starts", &self.starts, multi), ("Seed", &self.seed, global || multi)]
                 .into_iter().find(|(_, t, shown)| *shown && !t.trim().is_empty() && parse_num(t).is_none()).map(|(n, ..)| format!("{n} must be a number")))
     }
@@ -367,10 +394,12 @@ impl Calibrate {
         }
         if let Some(job) = &mut self.fit {
             for p in job.progress.try_iter() {
+                self.bridge_reports.progress(&p);
                 if f(&p["best"]).is_finite() { self.trace.push([f(&p["evals"]), f(&p["best"])]); }
                 self.last = Some(p);
             }
             if let Some(r) = job.take() {
+                self.bridge_reports.finish(&r);
                 self.fit = None;
                 match r {
                     Ok(v) => {
@@ -385,6 +414,37 @@ impl Calibrate {
                     }
                     Err(e) => { self.pending = None; self.error = Some(e); }
                 }
+            }
+        }
+    }
+
+    fn start_fit(&mut self, ctx: &AppCtx) {
+        let problem = self.problem();
+        self.fit = Some(ctx.spawn("calib.fit", json!({"problem": problem})));
+        (self.trace, self.last, self.error, self.note, self.pending) = (vec![], None, None, None, Some((problem, self.model)));
+    }
+
+    fn fitted_model(&self) -> Result<(String, String), String> {
+        let result = self.result.as_ref().ok_or("No fit yet.")?;
+        if self.stale() { return Err(results::STALE.into()); }
+        let status = s(&result["status"]);
+        let label = if status == "converged" { "Fitted parameters".to_owned() } else { format!("Fitted parameters (warning: the fit ended {status})") };
+        Ok((label, s(&result["antimony"])))
+    }
+
+    fn suggested_parameters(&self) -> Vec<Param> {
+        self.suggested.iter().cloned().chain(self.params.iter().filter(|p| p.source == "condition").cloned()).collect()
+    }
+
+    fn export_json(&self, result: &Value) -> String {
+        serde_json::to_string_pretty(&json!({"problem": self.ran, "result": result,
+            "engine": concat!("hwacha ", env!("CARGO_PKG_VERSION"))})).unwrap_or_default()
+    }
+
+    fn remove_condition_parameters(&mut self, experiment: &Experiment) {
+        for (_, parameter) in &experiment.cond {
+            if !self.exps.iter().any(|other| other.cond.iter().any(|(_, value)| value == parameter)) {
+                self.params.retain(|p| p.source != "condition" || p.id != *parameter);
             }
         }
     }
@@ -407,7 +467,7 @@ impl Calibrate {
         while self.exps.iter().any(|e| e.id == id) { id.push('_'); }
         let map_job = Some(ctx.spawn("calib.suggestMapping", json!({"columns": info})));
         self.exps.push(Experiment { on: true, id, file, cells: cells_of(&parsed), parsed, map, cond: vec![], map_job, kind: "time".into(), dose: String::new(),
-                                    weighting: "mean".into(), multiplier: "1".into() });
+                                    weighting: "mean".into(), multiplier: "1".into(), transform: Default::default(), transform_undo: vec![] });
         self.sel = self.exps.len() - 1;
     }
 
@@ -447,6 +507,13 @@ impl Calibrate {
 }
 
 impl Workspace for Calibrate {
+    fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &Value) -> Result<Option<Value>, String> {
+        self.bridge_begin(ctx, action, args)
+    }
+    fn bridge_poll(&mut self, ctx: &mut AppCtx, progress: &mut dyn FnMut(Value)) -> Option<Result<Value, String>> {
+        self.bridge_next(ctx, progress)
+    }
+    fn bridge_cancel(&mut self) { self.stop_bridge(); }
     fn name(&self) -> &'static str { "calibration" }
     fn tab_label(&self) -> &str { "Calibrate" }
     /// FMX's layout needs the width: the Model pane narrows, as for Pathway.
@@ -456,14 +523,15 @@ impl Workspace for Calibrate {
     /// ponytail: DefaultHasher may change between Rust releases, so a rebuilt app can show a saved fit as stale (safe side).
     fn state(&self) -> Option<Value> {
         macro_rules! keep { ($($f:ident),*) => { json!({$(stringify!($f): self.$f),*}) } }
-        Some(keep!(exps, sel, params, method, polish, estimate, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src))
+        Some(keep!(exps, sel, params, method, polish, estimate, objective, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src))
     }
     fn restore(&mut self, state: Option<&Value>) {
+        self.stop_bridge();
         *self = Calibrate::default();
         let Some(v) = state else { return };
         // each field on its own: one that does not read keeps its default
         macro_rules! load { ($($f:ident),*) => { $(if let Some(x) = v.get(stringify!($f)).and_then(|x| serde_json::from_value(x.clone()).ok()) { self.$f = x; })* } }
-        load!(exps, sel, params, method, polish, estimate, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src);
+        load!(exps, sel, params, method, polish, estimate, objective, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src);
         self.sel = self.sel.min(self.exps.len().saturating_sub(1));
     }
     /// Polls the jobs; the bar above the panels says what the problem is.

@@ -885,6 +885,17 @@ impl State {
     }
 
     /// The 3D results tab: the plotted series drawn in depth.
+    pub(crate) fn trajectory_variables(&self) -> Vec<String> {
+        let mut opts = vec!["time".to_string()];
+        opts.extend(self.info.iter().flat_map(sim::default_variables));
+        if let Some(Outcome::TimeCourse(table)) = &self.outcome {
+            for column in &table.columns {
+                if !opts.contains(column) { opts.push(column.clone()); }
+            }
+        }
+        opts
+    }
+
     pub(crate) fn plot3d_tab(&mut self, ui: &mut egui::Ui) {
         self.results_header(ui);
         let stochastic = self.task == Task::Stochastic;
@@ -900,9 +911,7 @@ impl State {
             else if matches!(self.outcome, Some(Outcome::Scan { steady: true, .. })) { "steady-state value" } else { "value" };
         // Offer default variables for a trajectory even if the current run omitted them.
         let table = match &self.outcome { Some(Outcome::TimeCourse(t)) if !stochastic => Some(t), _ => None };
-        let mut opts = vec!["time".to_string()];
-        opts.extend(self.info.iter().flat_map(sim::default_variables));
-        for c in table.iter().flat_map(|t| &t.columns) { if !opts.contains(c) { opts.push(c.clone()); } }
+        let opts = self.trajectory_variables();
         let traj = table.map(|t| (t, opts.as_slice()));
         let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Lines { x: &x, z, series: &series, traj }) else { return };
         self.plot_rect = r.rect;

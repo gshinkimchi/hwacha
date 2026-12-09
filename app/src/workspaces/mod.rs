@@ -52,6 +52,7 @@
 pub(crate) mod ai;
 mod annotate;
 mod bifurcation;
+mod bridge;
 mod calibration;
 mod floating_legend;
 mod interaction;
@@ -80,6 +81,15 @@ pub trait Workspace {
     fn request(&self) -> Option<Value> { None }
     /// What the workspace keeps in the project file; None = nothing.
     fn state(&self) -> Option<Value> { None }
+    /// Start a bridge operation. A pending result is collected on subsequent frames.
+    #[doc(hidden)]
+    fn bridge_start(&mut self, _ctx: &mut AppCtx, action: &str, _args: &Value) -> Result<Option<Value>, String> {
+        Err(format!("Unknown bridge action {action:?}."))
+    }
+    #[doc(hidden)]
+    fn bridge_poll(&mut self, _ctx: &mut AppCtx, _progress: &mut dyn FnMut(Value)) -> Option<Result<Value, String>> { None }
+    #[doc(hidden)]
+    fn bridge_cancel(&mut self) {}
     /// Back to the state an opened project saved; None: the project has none (start fresh).
     fn restore(&mut self, _state: Option<&Value>) {}
 }

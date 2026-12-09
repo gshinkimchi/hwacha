@@ -13,6 +13,7 @@ pub struct Validate {
     reports: Vec<(String, Value)>,
     selected: Option<String>,
     job: Option<Job>,
+    bridge: super::bridge::Reports,
     run_ids: Vec<String>,
     /// (tool, done, total) from the collector, and the running tool's own progress line.
     current: Option<(String, usize, usize)>,
@@ -92,6 +93,7 @@ impl Validate {
     fn poll(&mut self) {
         let Some(job) = &mut self.job else { return };
         for p in job.progress.try_iter() {
+            self.bridge.progress(&p);
             let (done, total) = (p["done"].as_u64().unwrap_or(0) as usize, p["total"].as_u64().unwrap_or(0) as usize);
             if let Some(t) = p["tool"].as_str() {
                 self.current = Some((t.to_string(), done, total));
@@ -104,7 +106,9 @@ impl Validate {
                 self.inner = Some([extra.join(", "), count].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "));
             }
         }
-        match job.take() {
+        let result = job.take();
+        if let Some(result) = &result { self.bridge.finish(result); }
+        match result {
             None => {}
             Some(Ok(v)) => {
                 let got: Vec<Value> = v["reports"].as_array().cloned().unwrap_or_default();
@@ -338,6 +342,30 @@ impl Validate {
 }
 
 impl Workspace for Validate {
+    fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &Value) -> Result<Option<Value>, String> {
+        use crate::bridge_actions::read;
+        if action != "run" { return Err(format!("Unknown validation action {action:?}.")); }
+        if self.job.is_some() { return Err("Validation is already running.".into()); }
+        let ids: Option<Vec<String>> = read(&args["tools"])?;
+        let csv: Option<String> = read(&args["csv"])?;
+        let data = csv.as_deref().map(parse_data).transpose()?;
+        self.tools = hwacha_validation::tool_list()["tools"].as_array().cloned().unwrap_or_default();
+        let ids = ids.filter(|ids| !ids.is_empty()).unwrap_or_else(|| self.tools.iter().map(|t| s(t, "id").to_owned()).collect());
+        if let Some(data) = data {
+            self.data = Some(data);
+            self.data_file = Some("Bridge data.csv".into());
+            self.data_error = None;
+        }
+        self.bridge.start();
+        self.run(ctx, ids);
+        Ok(None)
+    }
+    fn bridge_poll(&mut self, _: &mut AppCtx, progress: &mut dyn FnMut(Value)) -> Option<Result<Value, String>> {
+        self.poll();
+        self.bridge.take(progress)
+    }
+    fn bridge_cancel(&mut self) { if let Some(job) = &self.job { job.cancel(); } }
+    fn restore(&mut self, _: Option<&Value>) { self.bridge_cancel(); *self = Self::default(); }
     fn name(&self) -> &'static str { "validation" }
     fn tab_label(&self) -> &str { "Validate" }
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {

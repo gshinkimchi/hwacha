@@ -5,7 +5,7 @@ use crate::app::CopyFeedback;
 use crate::workspaces::{AppCtx, num};
 use egui::{RichText, Role};
 use elegance::{Badge, BadgeTone, Button, Callout, CalloutTone, Select, TextInput, Theme, glyphs};
-use hwacha_engine::serde_json::{self, Value, json};
+use hwacha_engine::serde_json::{Value, json};
 
 /// Why a stale result's actions are off.
 pub(super) const STALE: &str = "Model changed since this fit: fit it again first";
@@ -35,8 +35,7 @@ pub(super) fn show(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &mut AppCtx) {
 fn actions(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &mut AppCtx, r: &Value) {
     ui.horizontal_wrapped(|ui| {
         if ui.add(Button::new("Export JSON").outline()).on_hover_text("Problem, result and engine version").clicked() {
-            let body = serde_json::to_string_pretty(&json!({"problem": c.ran, "result": r, "engine": concat!("hwacha ", env!("CARGO_PKG_VERSION"))})).unwrap_or_default();
-            c.save(ctx, "JSON", "json", "calibration.json", body);
+            c.save(ctx, "JSON", "json", "calibration.json", c.export_json(r));
         }
         if ui.add(Button::new("Export CSV").outline()).on_hover_text("Fitted trajectories and data, long format").clicked() {
             c.save(ctx, "CSV", "csv", "calibration.csv", c.csv(r));

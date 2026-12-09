@@ -36,6 +36,7 @@ enum Wait {
     Click(Value),
     Capture(Tab, bool, bool),
     Screenshot(mpsc::Receiver<Reply>),
+    Workspace(usize),
 }
 
 enum RunReply {
@@ -119,6 +120,7 @@ impl Wait {
         match self {
             Self::Run(..) => app.act(Action::Stop, layout, ctx),
             Self::Job(job) => job.cancel(),
+            Self::Workspace(index) => app.workspaces[*index].bridge_cancel(),
             Self::Export(job, ..) => job.cancel(),
             Self::Import(job, ..) => job.cancel(),
             Self::Load(_) | Self::Click(_) | Self::Capture(..) | Self::Screenshot(_) => {}
@@ -168,6 +170,9 @@ impl Wait {
                 job.take()?
                     .and_then(|bytes| export_bytes(filename, bytes, *binary)),
             ),
+            Self::Workspace(index) => app.with_workspace(*index, ctx, |workspace, ctx| {
+                workspace.bridge_poll(ctx, &mut |progress| call.progress(progress))
+            }),
             Self::Click(value) => app
                 .bridge
                 .controls
@@ -253,7 +258,7 @@ fn status(app: &State, layout: &DockLayout<Tab>) -> Value {
             layout.active_tabs().into_iter().map(|tab| app.tab_label(*tab)).collect::<Vec<_>>()
         } else { Vec::new() },
         "theme": if app.settings.light { "light" } else { "dark" },
-        "running": app.run.is_some(),
+        "running": app.run.is_some() || matches!(app.bridge.active, Some((_, Wait::Workspace(_), _))),
         "model_status": match (app.project.is_some(), &app.status) {
             (true, ModelStatus::Loaded) => "Loaded",
             (true, ModelStatus::Loading) => "Loading",
@@ -467,6 +472,9 @@ fn handle(
                 Ok(Later(Wait::Load(json!({"restored": index}))))
             }
         }
+        "graph.options" => graph_options(app, layout, args),
+        "plot3d.set" => plot3d(app, layout, ctx, args),
+        action if action.contains('.') => workspace(app, layout, ctx, action, args),
         "export" if args["kind"] == "png" => {
             let tab = layout
                 .active_tabs()
@@ -871,4 +879,171 @@ fn export(app: &State, ctx: &egui::Context, args: &Value) -> Result<ResultInFram
         format!("{name}.{}", kind.1),
         kind.0 == "omex",
     )))
+}
+
+fn workspace(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    ctx: &egui::Context,
+    action: &str,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    let (group, command) = action.split_once('.').unwrap();
+    let name = match group {
+        "calibrate" => "calibration",
+        "validate" => "validation",
+        name => name,
+    };
+    let index = app
+        .workspaces
+        .iter()
+        .position(|workspace| workspace.name() == name)
+        .ok_or_else(|| format!("Unknown bridge action {action:?}."))?;
+    let result = app.with_workspace(index, ctx, |workspace, ctx| {
+        workspace.bridge_start(ctx, command, args)
+    })?;
+    layout.activate(&Tab::Workspace(index));
+    Ok(match result {
+        Some(value) => Now(value),
+        None => Later(Wait::Workspace(index)),
+    })
+}
+
+#[derive(Deserialize)]
+struct LineOptions {
+    color: Option<String>,
+    dash: Option<String>,
+    width: Option<f32>,
+}
+
+fn line_width(width: f32) -> Result<f32, String> {
+    if width.is_finite() && (0.5..=6.0).contains(&width) {
+        Ok(width)
+    } else {
+        Err("Line width must be between 0.5 and 6.".into())
+    }
+}
+
+fn graph_options(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    let width: Option<f32> = read(&args["lineWidth"])?;
+    let width = width.map(line_width).transpose()?;
+    let series: Option<BTreeMap<String, LineOptions>> = read(&args["series"])?;
+    let y_range: Option<[f64; 2]> = read(&args["yRange"])?;
+    if let Some([low, high]) = y_range
+        && low >= high
+    {
+        return Err("The Y minimum must be below the maximum.".into());
+    }
+    let log_x: Option<bool> = read(&args["logX"])?;
+    let log_y: Option<bool> = read(&args["logY"])?;
+    let grid: Option<bool> = read(&args["grid"])?;
+    let mut changes = Vec::new();
+    for (name, style) in series.into_iter().flatten() {
+        let color = style
+            .color
+            .map(|code| {
+                let hex = code
+                    .strip_prefix('#')
+                    .filter(|hex| hex.len() == 6)
+                    .ok_or("Use a color in #rrggbb format.")?;
+                let rgb = u32::from_str_radix(hex, 16)
+                    .map_err(|_| "Use a color in #rrggbb format.")?
+                    .to_be_bytes();
+                Ok::<_, &str>([rgb[1], rgb[2], rgb[3]])
+            })
+            .transpose()?;
+        let dash = style
+            .dash
+            .map(|dash| match dash.as_str() {
+                "solid" => Ok(0),
+                "dashed" => Ok(1),
+                "dotted" => Ok(2),
+                _ => Err("Dash must be solid, dashed or dotted."),
+            })
+            .transpose()?;
+        changes.push((name, color, dash, style.width.map(line_width).transpose()?));
+    }
+
+    let project = app.project.as_mut().unwrap();
+    if let Some(width) = width {
+        project.line_width = width;
+        for style in project.line_styles.values_mut() {
+            style.width = None;
+        }
+    }
+    if let Some(log_x) = log_x {
+        project.log_x = log_x;
+    }
+    if let Some(log_y) = log_y {
+        project.log_y = log_y;
+    }
+    if let Some(grid) = grid {
+        project.grid = grid;
+    }
+    if args.get("yRange").is_some() {
+        project.y_fixed = y_range.is_some();
+        if let Some([low, high]) = y_range {
+            (project.y_min, project.y_max) = (low, high);
+        }
+    }
+    for (name, color, dash, width) in changes {
+        if let Some(color) = color {
+            project.colors.insert(name.clone(), color);
+        }
+        let style = project.line_styles.entry(name).or_default();
+        if let Some(dash) = dash {
+            style.dash = Some(dash);
+        }
+        if let Some(width) = width {
+            style.width = Some(width);
+        }
+    }
+    layout.activate(&Tab::Plot);
+    Ok(Now(
+        json!({"lineWidth": project.line_width, "logX": project.log_x, "logY": project.log_y,
+        "grid": project.grid, "yRange": project.y_fixed.then_some([project.y_min, project.y_max])}),
+    ))
+}
+
+fn plot3d(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    ctx: &egui::Context,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    let mode = required(args, "mode")?;
+    let axes = match mode {
+        "series" => None,
+        "trajectory" => {
+            model_ready(app)?;
+            let opts = app.trajectory_variables();
+            let axes: Option<[String; 3]> = read(&args["axes"])?;
+            let axes = axes
+                .or_else(|| app.traj.clone())
+                .unwrap_or_else(|| crate::plot3d::default_xyz(&opts));
+            if let Some(axis) = axes.iter().find(|axis| !opts.contains(axis)) {
+                return Err(format!("Unknown trajectory axis {axis:?}."));
+            }
+            Some(axes)
+        }
+        _ => return Err("3D mode must be series or trajectory.".into()),
+    };
+    app.traj.clone_from(&axes);
+    crate::plot3d::set_trajectory(ctx, axes.clone());
+    if axes.is_some() && app.task != Task::TimeCourse {
+        app.act(Action::SetTask(Task::TimeCourse), layout, ctx);
+    }
+    layout.activate(&Tab::Plot3d);
+    let value = json!({"mode": mode, "axes": axes});
+    if axes.as_ref().is_some_and(|axes| !matches!(&app.outcome,
+        Some(sim::Outcome::TimeCourse(table)) if axes.iter().all(|axis| table.columns.contains(axis)))) {
+        app.start(Task::TimeCourse);
+        Ok(Later(Wait::Run(RunReply::Data(value), None)))
+    } else {
+        Ok(Now(value))
+    }
 }

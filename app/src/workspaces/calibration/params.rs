@@ -4,7 +4,7 @@ use super::{Calibrate, Param, f, muted, named, parse_num, s};
 use crate::workspaces::{AppCtx, num};
 use egui::{RichText, Role};
 use elegance::{Accent, Badge, BadgeTone, Button, ButtonSize, Callout, CalloutTone, Checkbox, Select, TextInput, Theme};
-use hwacha_engine::serde_json::{Value, json};
+use hwacha_engine::serde_json::Value;
 
 /// FMX's optimizers (nitro). Differential Evolution and Particle Swarm are polished with Levenberg-Marquardt by default.
 const METHODS: [(&str, &str); 4] = [("lm", "Levenberg-Marquardt"), ("nelder", "Nelder-Mead"), ("de", "Differential Evolution"), ("pso", "Particle Swarm")];
@@ -54,19 +54,14 @@ fn header(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &mut AppCtx) {
         }
         let can = !c.suggested.is_empty();
         if ui.add(Button::new("Reset to suggested").outline().enabled(can)).on_hover_text("Replaces the table with fresh suggestions; your edits are discarded").clicked() {
-            // unknown conditions stay: the Data tab's conditions name them
-            let cond: Vec<_> = c.params.iter().filter(|p| p.source == "condition").cloned().collect();
-            c.params = c.suggested.iter().cloned().chain(cond).collect();
+            c.params = c.suggested_parameters();
         }
-        let r = c.result.as_ref();
-        // a stale result's antimony is the fit-time text: applying it would undo the edits since
-        let why = if r.is_none() { Some("No fit yet") } else if c.stale() { Some(super::results::STALE) } else { None };
+        let fitted = c.fitted_model();
+        let why = fitted.as_ref().err().map(String::as_str);
         if ui.add(Button::new("Apply to model…").accent(Accent::Blue).disabled_reason(why))
-            .on_hover_text("Writes the fitted values into the model. Shows the change as a diff; nothing changes until you apply it").clicked() {
-            let r = r.unwrap();
-            let status = s(&r["status"]);
-            let t = if status == "converged" { "Fitted parameters".to_string() } else { format!("Fitted parameters (warning: the fit ended {status})") };
-            ctx.propose_model(t, s(&r["antimony"]));
+            .on_hover_text("Writes the fitted values into the model. Shows the change as a diff; nothing changes until you apply it").clicked()
+            && let Ok((title, model)) = fitted {
+            ctx.propose_model(title, model);
         }
     });
 }
@@ -200,9 +195,7 @@ fn run(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &AppCtx) {
                 Some(v) if v["ok"] != true => Some(format!("Fix the problem first: {}", v["errors"][0].as_str().unwrap_or(""))), _ => None } };
         let can = !running && why.is_none();
         if named(ui.add(Button::new("Run").accent(Accent::Green).enabled(can).disabled_reason(why)), Role::Button, "Run fit").clicked() {
-            let p = c.problem();
-            c.fit = Some(ctx.spawn("calib.fit", json!({"problem": p})));
-            (c.trace, c.last, c.error, c.note, c.pending) = (vec![], None, None, None, Some((p, c.model)));
+            c.start_fit(ctx);
         }
         let stop = named(ui.add(Button::new("Cancel").outline().enabled(running)), Role::Button, "Cancel fit")
             .on_hover_text("Stops the fit and keeps the best parameters found so far");
@@ -212,8 +205,9 @@ fn run(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &AppCtx) {
             ui.add_enabled_ui(!running, |ui| ui.menu_button("More methods", |ui| {
                 for (v, l) in MORE { if ui.selectable_label(c.method == v, l).clicked() { c.method = v.into(); ui.close(); } }
                 ui.separator();
-                ui.add(Checkbox::new(&mut c.estimate, "Estimate noise per observable"))
-                    .on_hover_text("Fits one noise SD per observable instead of the Data tab's weighting: a true likelihood, so AIC and BIC compare likelihoods.");
+                if ui.add(Checkbox::new(&mut c.estimate, "Estimate noise per observable"))
+                    .on_hover_text("Fits one noise SD per observable instead of the Data tab's weighting: a true likelihood, so AIC and BIC compare likelihoods.")
+                    .changed() { c.objective = None; }
             }));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if running {

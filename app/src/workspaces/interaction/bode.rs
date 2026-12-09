@@ -200,18 +200,45 @@ impl BodePanel {
         }
     }
 
-    pub(super) fn controls(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
+    fn poll(&mut self, frame: u64) {
         if let Some(result) = self.job.as_mut().and_then(Job::take) {
             self.job = None;
             match result {
                 Ok(figure) => {
                     self.figure = Some(figure);
-                    self.view = plots::View::new(ui.ctx().cumulative_frame_nr());
+                    self.view = plots::View::new(frame);
                     self.error = None;
                 }
                 Err(error) => self.error = Some(error),
             }
         }
+    }
+
+    pub(super) fn bridge_run(&mut self, ctx: &AppCtx) -> Result<(), String> {
+        self.refresh_model(ctx);
+        if self.job.is_some() { return Err("A frequency response is already running.".into()); }
+        let choices = self.choices.as_ref().ok_or("Load a valid model first.")?;
+        let (inputs, request) = self.settings.request(choices, ctx)?;
+        let source = self.source.clone();
+        let layout = self.settings.layout;
+        self.start(ctx, source, layout, inputs, request);
+        Ok(())
+    }
+
+    pub(super) fn bridge_result(&mut self, frame: u64) -> Option<Result<serde_json::Value, String>> {
+        self.poll(frame);
+        if self.job.is_some() { return None; }
+        if let Some(error) = &self.error { return Some(Err(error.clone())); }
+        Some(self.figure.as_ref().map(|figure| {
+            let (columns, rows) = figure.table(self.settings.linear);
+            serde_json::json!({"columns": columns, "rows": rows})
+        }).ok_or_else(|| "No frequency response result.".into()))
+    }
+
+    pub(super) fn bridge_stop(&mut self) { self.job = None; }
+
+    pub(super) fn controls(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
+        self.poll(ui.ctx().cumulative_frame_nr());
         let Some(choices) = &self.choices else {
             ui.label("Load a valid model to choose inputs and outputs.");
             return;
@@ -338,15 +365,16 @@ impl BodePanel {
         {
             let source = self.source.clone();
             let layout = settings.layout;
-            self.error = None;
-            self.job = Some(
-                ctx.runner
-                    .spawn(move |_| compute(&source, inputs, request, layout)),
-            );
+            self.start(ctx, source, layout, inputs, request);
         }
         if running {
             ui.spinner();
         }
+    }
+
+    fn start(&mut self, ctx: &AppCtx, source: String, layout: Layout, inputs: Vec<String>, request: BodeRequest) {
+        self.error = None;
+        self.job = Some(ctx.runner.spawn(move |_| compute(&source, inputs, request, layout)));
     }
 
     pub(super) fn output(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {

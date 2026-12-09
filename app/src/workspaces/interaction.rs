@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Default)]
 pub struct Interaction {
     method: Method,
+    bridge_method: Option<Method>,
     map: MapPanel,
     bode: bode::BodePanel,
 }
@@ -49,6 +50,47 @@ struct AnalyzeState {
 }
 
 impl Workspace for Interaction {
+    fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &serde_json::Value) -> Result<Option<serde_json::Value>, String> {
+        if action != "run" { return Err(format!("Unknown analysis action {action:?}.")); }
+        let method = match crate::bridge_actions::required(args, "kind")?.to_ascii_lowercase().as_str() {
+            "map" | "interaction map" | "interactionmap" => {
+                if self.map.job.is_some() { return Err("An interaction map is already running.".into()); }
+                self.map.start(ctx);
+                Method::Map
+            }
+            "frequencyresponse" | "frequency response" | "bode" => {
+                self.bode.bridge_run(ctx)?;
+                Method::FrequencyResponse
+            }
+            _ => return Err("Choose Interaction map or Frequency response.".into()),
+        };
+        self.method = method;
+        self.bridge_method = Some(method);
+        Ok(None)
+    }
+    fn bridge_poll(&mut self, ctx: &mut AppCtx, _: &mut dyn FnMut(serde_json::Value)) -> Option<Result<serde_json::Value, String>> {
+        let result = match self.bridge_method? {
+            Method::Map => {
+                self.map.poll();
+                if self.map.job.is_some() { return None; }
+                if let Some(error) = &self.map.error {
+                    Err(error.clone())
+                } else {
+                    serde_json::to_value(&self.map.map).map_err(|e| e.to_string())
+                }
+            }
+            Method::FrequencyResponse => self.bode.bridge_result(ctx.runner.egui.cumulative_frame_nr())?,
+        };
+        self.bridge_method = None;
+        Some(result)
+    }
+    fn bridge_cancel(&mut self) {
+        match self.bridge_method.take() {
+            Some(Method::Map) => self.map.job = None,
+            Some(Method::FrequencyResponse) => self.bode.bridge_stop(),
+            None => {}
+        }
+    }
     fn name(&self) -> &'static str { "analyze" }
     fn tab_label(&self) -> &str { "Analyze" }
 
@@ -114,7 +156,7 @@ impl Default for MapPanel {
 fn arrow(s: i8) -> &'static str { if s > 0 { "→" } else { "⊣" } }
 
 impl MapPanel {
-    fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+    fn poll(&mut self) {
         if let Some(r) = self.job.as_mut().and_then(Job::take) {
             self.job = None;
             match r {
@@ -127,6 +169,20 @@ impl MapPanel {
                 Err(e) => self.error = Some(e),
             }
         }
+    }
+    fn start(&mut self, ctx: &AppCtx) {
+        let tc = &ctx.time_course;
+        let req = InteractionRequest {
+            variable_values: tc.variable_values.clone(),
+            point: [Point::SteadyState, Point::Initial, Point::Time(self.time.trim().parse().unwrap_or(0.0))][self.point],
+            orbit: self.orbit.then_some((tc.start_time, tc.end_time, tc.number_of_points)),
+        };
+        let src = ctx.antimony().to_string();
+        self.error = None;
+        self.job = Some(ctx.runner.spawn(move |_| hwacha_engine::interaction_map(&src, &req)));
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+        self.poll();
         ui.label("Evaluate the Jacobian at");
         ui.add(SegmentedControl::new(&mut self.point, ["Steady state", "Initial", "Time"]).fill().id_salt("im_point"));
         if self.point == 2 { ui.add(TextInput::new(&mut self.time).label("Time").desired_width(90.0).id_salt("im_time")); }
@@ -140,13 +196,7 @@ impl MapPanel {
         let why = (self.point == 2 && time.is_none()).then(|| "Time must be a number, 0 or more".to_string());
         let running = self.job.is_some();
         if ui.add(Button::new("Make Interaction Map").accent(Accent::Green).enabled(why.is_none() && !running).disabled_reason(why)).clicked() {
-            let req = InteractionRequest {
-                variable_values: tc.variable_values.clone(),
-                point: [Point::SteadyState, Point::Initial, Point::Time(time.unwrap_or(0.0))][self.point],
-                orbit: self.orbit.then_some((tc.start_time, tc.end_time, tc.number_of_points)),
-            };
-            let src = ctx.antimony().to_string();
-            self.job = Some(ctx.runner.spawn(move |_| hwacha_engine::interaction_map(&src, &req)));
+            self.start(ctx);
         }
         if running { ui.spinner(); }
         let Some(m) = &self.map else { return };
