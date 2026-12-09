@@ -243,7 +243,7 @@ impl HwachaApp {
             let ctx = app.st.runner.egui.clone();
             app.st.bridge.startup = std::thread::Builder::new().name("hwacha-bridge-startup".into()).spawn(move || {
                 let wake = ctx.clone();
-                crate::bridge::Server::start_with_wake(&crate::bridge::bridge_dir(), move || wake.request_repaint())
+                crate::bridge::Server::start_with_wake(&crate::bridge::bridge_dir(), move || crate::bridge_actions::wake(&wake))
             }).ok();
         }
         app
@@ -253,7 +253,7 @@ impl HwachaApp {
     pub fn start_bridge(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
         let ctx = self.st.runner.egui.clone();
         let wake = ctx.clone();
-        self.st.bridge.server = Some(crate::bridge::Server::start_with_wake(dir, move || wake.request_repaint())?);
+        self.st.bridge.server = Some(crate::bridge::Server::start_with_wake(dir, move || crate::bridge_actions::wake(&wake))?);
         if self.st.bridge.controls.is_none() {
             self.st.bridge.controls = Some(crate::bridge_view::Input::install(&ctx));
         }

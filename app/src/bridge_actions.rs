@@ -102,7 +102,20 @@ pub(crate) fn run_stopped(app: &mut State) {
     }
 }
 
+/// Run the UI for a bridge call even when the window is covered or minimized: eframe skips `App::ui`
+/// for an occluded window, and that is where calls are handled.
+pub(crate) fn wake(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+    ctx.request_repaint();
+}
+
 pub(crate) fn poll(app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
+    poll_calls(app, layout, ctx);
+    // a call still in progress needs more frames, also while the window is hidden
+    if app.bridge.active.is_some() || !app.bridge.queued.is_empty() { wake(ctx); }
+}
+
+fn poll_calls(app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
     if app.bridge.startup.as_ref().is_some_and(|startup| startup.is_finished())
         && let Some(startup) = app.bridge.startup.take()
         && let Ok(Ok(server)) = startup.join()

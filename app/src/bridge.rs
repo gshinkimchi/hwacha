@@ -232,6 +232,9 @@ fn serve(
     stop: &AtomicBool,
     wake: &dyn Fn(),
 ) -> io::Result<()> {
+    // macOS: an accepted socket inherits the listener's non-blocking mode; a reply larger than the
+    // send buffer (a screenshot) then failed with WouldBlock and was cut short
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(POLL))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::with_capacity(64 * 1024, stream.try_clone()?);
@@ -448,6 +451,20 @@ mod tests {
         });
         drop(server);
         assert!(!dir.path().join("bridge.json").exists());
+    }
+
+    /// A screenshot reply is megabytes: more than the socket's send buffer (macOS accepted
+    /// sockets inherit the listener's non-blocking mode, and a full buffer cut the reply short).
+    #[test]
+    fn large_reply() {
+        let dir = TestDir::new();
+        let server = Server::start(dir.path()).unwrap();
+        thread::scope(|s| {
+            let client = s.spawn(|| invoke(dir.path()));
+            let reply = json!({"_png": "A".repeat(8 * 1024 * 1024)});
+            next(&server).reply(Ok(reply.clone()));
+            assert_eq!(client.join().unwrap().unwrap(), reply);
+        });
     }
 
     #[test]
