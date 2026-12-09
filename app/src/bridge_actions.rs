@@ -1,4 +1,5 @@
 //! Dispatch local bridge calls from the window's frame loop.
+use crate::bridge_view::{self, Controls};
 use crate::{
     app::{Action, ModelStatus, State, Tab, Task, range_for},
     bridge::{Call, Server},
@@ -12,13 +13,16 @@ use hwacha_engine::Error;
 use hwacha_sbml_import::biomodels;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, mpsc};
 
 const NO_PROJECT: &str = "No project is open.";
 
 #[derive(Default)]
 pub(crate) struct Dispatcher {
     pub server: Option<Server>,
+    pub controls: Option<Arc<Mutex<Controls>>>,
+    pub tab_rects: HashMap<Tab, egui::Rect>,
     active: Option<(Call, Wait, Option<String>)>,
     queued: VecDeque<Call>,
 }
@@ -29,6 +33,9 @@ enum Wait {
     Job(Job<Value>),
     Export(Job<Vec<u8>>, String, bool),
     Import(Job<(String, String)>, bool),
+    Click(Value),
+    Capture(Tab, bool, bool),
+    Screenshot(mpsc::Receiver<Reply>),
 }
 
 enum RunReply {
@@ -64,12 +71,14 @@ pub(crate) fn poll(app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Co
         let result = if call.cancelled() {
             wait.cancel(app, layout, ctx);
             Some(Err("Cancelled.".into()))
-        } else if !matches!(wait, Wait::Job(_) | Wait::Export(..))
-            && project.as_deref() != app.project.as_ref().map(|p| p.id.as_str())
+        } else if !matches!(
+            wait,
+            Wait::Job(_) | Wait::Export(..) | Wait::Click(_) | Wait::Screenshot(_)
+        ) && project.as_deref() != app.project.as_ref().map(|p| p.id.as_str())
         {
             Some(Err("The active project changed.".into()))
         } else {
-            wait.poll(app, &call)
+            wait.poll(app, ctx, &call)
         };
         match result {
             Some(result) => call.reply(result),
@@ -112,11 +121,11 @@ impl Wait {
             Self::Job(job) => job.cancel(),
             Self::Export(job, ..) => job.cancel(),
             Self::Import(job, ..) => job.cancel(),
-            Self::Load(_) => {}
+            Self::Load(_) | Self::Click(_) | Self::Capture(..) | Self::Screenshot(_) => {}
         }
     }
 
-    fn poll(&mut self, app: &mut State, call: &Call) -> Option<Reply> {
+    fn poll(&mut self, app: &mut State, ctx: &egui::Context, call: &Call) -> Option<Reply> {
         match self {
             Self::Load(_) if app.status == ModelStatus::Loading || app.run.is_some() => None,
             Self::Load(value) => {
@@ -159,6 +168,40 @@ impl Wait {
                 job.take()?
                     .and_then(|bytes| export_bytes(filename, bytes, *binary)),
             ),
+            Self::Click(value) => app
+                .bridge
+                .controls
+                .as_ref()?
+                .lock()
+                .unwrap()
+                .click_finished()
+                .then(|| Ok(value.take())),
+            Self::Capture(tab, plot, export) => {
+                let Some(rect) = app.bridge.tab_rects.get(tab).copied() else {
+                    return Some(Err(format!(
+                        "The {} tab is not visible.",
+                        app.tab_label(*tab)
+                    )));
+                };
+                let rect = if *plot && app.plot_rect.is_positive() {
+                    rect.intersect(app.plot_rect)
+                } else {
+                    rect
+                };
+                *self = Self::Screenshot(bridge_view::screenshot(
+                    ctx,
+                    Some(rect),
+                    export.then_some("plot.png"),
+                ));
+                None
+            }
+            Self::Screenshot(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("The window did not return a screenshot.".into()))
+                }
+            },
             Self::Import(job, simulate) => {
                 let (name, sbml) = match job.take()? {
                     Ok(model) => model,
@@ -300,6 +343,40 @@ fn handle(
             }))));
         }
         "biomodels.open" => return download(app, required(args, "id")?, None, true),
+        "ui.labels" => {
+            let controls = app
+                .bridge
+                .controls
+                .as_ref()
+                .ok_or("Window controls are unavailable.")?;
+            return Ok(Now(controls.lock().unwrap().labels()));
+        }
+        "ui.click" => {
+            let controls = app
+                .bridge
+                .controls
+                .as_ref()
+                .ok_or("Window controls are unavailable.")?;
+            let result = controls.lock().unwrap().click(args)?;
+            return Ok(Later(Wait::Click(result)));
+        }
+        "ui.screenshot" => {
+            let view = args["view"].as_str().unwrap_or("window");
+            if view.eq_ignore_ascii_case("window") {
+                return Ok(Later(Wait::Screenshot(bridge_view::screenshot(
+                    ctx, None, None,
+                ))));
+            }
+            project(app)?;
+            let plot = view.eq_ignore_ascii_case("plot");
+            let tab = if plot {
+                Tab::Plot
+            } else {
+                tab_named(app, layout, view).ok_or("Unknown screenshot view.")?
+            };
+            layout.activate(&tab);
+            return Ok(Later(Wait::Capture(tab, plot, false)));
+        }
         "ui.show" => return show(app, layout, ctx, args),
         _ => {}
     }
@@ -389,6 +466,16 @@ fn handle(
                 app.act(Action::Restore(index, args["run"] == true), layout, ctx);
                 Ok(Later(Wait::Load(json!({"restored": index}))))
             }
+        }
+        "export" if args["kind"] == "png" => {
+            let tab = layout
+                .active_tabs()
+                .into_iter()
+                .copied()
+                .find(|tab| matches!(tab, Tab::Plot | Tab::Plot3d | Tab::Steady))
+                .unwrap_or(Tab::Plot);
+            layout.activate(&tab);
+            Ok(Later(Wait::Capture(tab, true, true)))
         }
         "export" => export(app, ctx, args),
         _ => Err(format!("Unknown bridge action {action:?}.")),
@@ -773,7 +860,6 @@ fn export(app: &State, ctx: &egui::Context, args: &Value) -> Result<ResultInFram
                 true,
             )?));
         }
-        "png" => return Err("PNG export requires the screenshot action.".into()),
         "sbml" => ("sbml", "xml"),
         "python" => ("python", "py"),
         "sedml" => ("sedml", "sedml"),

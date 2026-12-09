@@ -182,3 +182,44 @@ fn sim_while_running_and_no_project() {
         "No project is open."
     );
 }
+
+#[test]
+fn screenshot_window_and_plot() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut window = Window::new("screenshot");
+    window
+        .harness
+        .render()
+        .expect("Screenshot renderer unavailable");
+    window.example("Lorenz Attractor");
+    window.invoke("sim.timeCourse", json!({}));
+    let screenshot = |window: &mut Window, view: &str| {
+        let result = window.invoke("ui.screenshot", json!({"view": view}));
+        let bytes = STANDARD.decode(result["_png"].as_str().unwrap()).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(result["width"], image.width());
+        assert_eq!(result["height"], image.height());
+        assert!(image.width() > 100 && image.height() > 100);
+        (image.width(), image.height())
+    };
+    let (width, height) = screenshot(&mut window, "window");
+    let (plot_width, plot_height) = screenshot(&mut window, "plot");
+    assert!(plot_width < width && plot_height < height);
+}
+
+#[test]
+fn click_tab_by_label() {
+    let mut window = Window::new("click");
+    window.invoke("ui.click", json!({"label": "Steady"}));
+    assert_eq!(window.invoke("app.status", json!({}))["task"], "Steady");
+}
+
+#[test]
+fn click_unknown_label() {
+    let mut window = Window::new("click-unknown");
+    let error = window
+        .call("ui.click", json!({"label": "Stead"}))
+        .unwrap_err();
+    assert!(error.contains("Steady"), "{error}");
+    assert!(error.contains("Closest labels"), "{error}");
+}

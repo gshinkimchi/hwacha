@@ -248,7 +248,11 @@ impl HwachaApp {
     /// Start the local app bridge in an explicit directory (also used by isolated tests).
     pub fn start_bridge(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
         let ctx = self.st.runner.egui.clone();
-        self.st.bridge.server = Some(crate::bridge::Server::start_with_wake(dir, move || ctx.request_repaint())?);
+        let wake = ctx.clone();
+        self.st.bridge.server = Some(crate::bridge::Server::start_with_wake(dir, move || wake.request_repaint())?);
+        if self.st.bridge.controls.is_none() {
+            self.st.bridge.controls = Some(crate::bridge_view::Input::install(&ctx));
+        }
         Ok(())
     }
 
@@ -343,6 +347,7 @@ impl HwachaApp {
         let pill = st.project.is_some().then(|| egui::Panel::bottom("chat").resizable(false)
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 12 }))
             .show(ui, |ui| { let c = ui.ctx().clone(); st.with_ai(&c, |ai, ctx| ai.bar(ui, ctx)) }).inner);
+        st.bridge.tab_rects.clear();
         let dock = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
             if st.project.is_some() {
                 // tabs stay where the app puts them. elegance's dock has no switch to turn tab dragging off, so a
@@ -1345,6 +1350,10 @@ impl DockViewer for State {
         DockTab::new(self.tab_label(*tab)).closable(false)
     }
     fn ui(&mut self, ui: &mut egui::Ui, tab: &Tab) {
+        if self.bridge.server.is_some() {
+            self.bridge.tab_rects.insert(*tab, ui.clip_rect());
+            if matches!(tab, Tab::Plot | Tab::Plot3d | Tab::Steady) { self.plot_rect = egui::Rect::NOTHING; }
+        }
         match tab {
             Tab::Model => self.model_tab(ui),
             Tab::Workspace(i) => {
