@@ -254,3 +254,25 @@ fn lorenz_trajectory() {
     h.run_steps(2);
     h.snapshot_options("plot3d_lorenz_trajectory", &SnapshotOptions::new().max_failed_pixels(400));
 }
+
+/// A Lorenz trajectory's u, v, w do not follow the user to the next model: switching examples
+/// used to send them as selections and the engine refused ("selection 'u': unknown symbol").
+#[test]
+fn trajectory_reset_on_model_switch() {
+    let mut h = harness("traj-switch", false);
+    settle(&mut h);
+    h.state_mut().load_example("Lorenz Attractor");
+    settle(&mut h);
+    h.state_mut().run_task(Task::TimeCourse);
+    settle(&mut h);
+    h.state_mut().show_tab(Tab::Plot3d);
+    h.run_steps(3);
+    h.get_by_label("Trajectory").click();
+    h.run_steps(2);
+    settle(&mut h);
+    h.state_mut().load_example("Feedback Oscillator Model");
+    settle(&mut h);
+    h.state_mut().run_task(Task::TimeCourse);
+    settle(&mut h);
+    assert_eq!(h.state().run_error(), None);
+}

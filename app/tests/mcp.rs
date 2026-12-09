@@ -285,6 +285,11 @@ fn mcp_safe_mode_and_png() {
     assert!(is_png(&png(&m.ok(4, "export_png", json!({"kind": "pathway", "path": "figures/net.png"})))));
     assert!(is_png(&png(&m.ok(5, "export_png", json!({"path": "figures/scan.png", "x": [1, 2, 3], "series": {"J": [1, 4, 9]}})))));
     assert!(is_png(&png(&m.ok(5, "export_png", json!({"kind": "interaction", "path": "figures/im.png", "point": "initial"})))));
+    // no path: the image comes back in the reply as an MCP image block, no file written
+    let r = m.rpc(5, "tools/call", json!({"name": "export_png", "arguments": {"end": 20}}))["result"].clone();
+    let img = r["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").expect("image block").clone();
+    assert_eq!(img["mimeType"], "image/png");
+    assert!(img["data"].as_str().unwrap().starts_with("iVBORw0KGgo") && r["structuredContent"].get("_png").is_none() && r["structuredContent"].get("written").is_none(), "{r}");
     let g = m.ok(5, "interaction_graph", json!({"point": {"time": 1.0}, "orbit": {"end": 5, "points": 20}}));
     assert!(g["nodes"].as_array().is_some_and(|n| !n.is_empty()) && g["edges"][0]["signConstancy"].is_string() && g["loops"].is_array(), "{g}");
     // never over an existing file, never outside the root, only .png

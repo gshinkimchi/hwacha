@@ -574,6 +574,8 @@ impl State {
         let all: Vec<&String> = groups.iter().flat_map(|g| &g.1).collect();
         p.selection.retain(|s| s.is_empty() || all.contains(&s));
         if p.x_axis != "time" && !all.contains(&&p.x_axis) { p.x_axis = "time".into(); }
+        // a trajectory from the previous model (Lorenz u, v, w) would be requested as selections
+        if self.traj.as_ref().is_some_and(|t| t.iter().any(|v| v != "time" && !all.contains(&v))) { self.traj = None; }
         if p.scan.parameter.is_empty() || !set.iter().any(|s| s.0 == p.scan.parameter) {
             p.scan.parameter = set.first().map(|s| s.0.clone()).unwrap_or_default();
         }

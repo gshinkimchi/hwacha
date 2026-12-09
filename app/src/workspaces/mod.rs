@@ -436,10 +436,10 @@ fn plot_y_on(ui: &mut egui::Ui, id: &str, x_label: egui::WidgetText, y_label: eg
                     }
                 } else {
                     let style = [egui_plot::LineStyle::Solid, egui_plot::LineStyle::dashed_dense(), egui_plot::LineStyle::dotted_dense()][s.dash as usize % 3];
-                    // egui_plot draws a line whose x never goes back as a filled min/max band per x; a line with vertical
-                    // jumps (two points at one x: a stochastic run's staircase) then fills between its steps in wedges
-                    let jumps = s.points.windows(2).any(|w| w[0][0] == w[1][0]);
-                    legend.add(p, egui_plot::Line::new(s.name.clone(), pts).color(c).width(s.width).style(style).allow_band(!jumps));
+                    // never egui_plot's min/max band: its height is the stroke width, so steep stretches drew thinner than
+                    // flat ones whenever two points shared a pixel column, and a staircase filled in wedges.
+                    // ponytail: every point is stroked; bring the band back for very long runs if drawing gets slow
+                    legend.add(p, egui_plot::Line::new(s.name.clone(), pts).color(c).width(s.width).style(style).allow_band(false));
                 }
             }
         });

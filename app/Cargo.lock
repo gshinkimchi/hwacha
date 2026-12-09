@@ -3175,6 +3175,7 @@ dependencies = [
  "annot-engine",
  "annot-model",
  "annot-online",
+ "base64 0.22.1",
  "directories",
  "eframe",
  "egui",

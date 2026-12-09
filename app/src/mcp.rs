@@ -127,18 +127,21 @@ impl Server {
         let args = if p["arguments"].is_object() { p["arguments"].clone() } else { json!({}) };
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (tool.run)(self, &args, &ctx)))
             .unwrap_or_else(|_| Err(Error::runtime("The tool panicked.")))
-            .and_then(|v| {
+            .and_then(|mut v| {
+                // an image result: sent as an MCP image block, not as text
+                let png = v.as_object_mut().and_then(|o| o.remove("_png"));
                 let text = v.to_string();
                 if text.len() > MAX_RESULT {
                     return Err(Error::value(format!("The result is {:.1} MB, over the {} MB one reply can carry (MCP clients drop the \
                         connection on larger messages). Ask for less: fewer selections, points or replicates.", text.len() as f64 / 1e6, MAX_RESULT / 1_000_000)));
                 }
-                Ok((v, text))
+                Ok((v, text, png))
             });
         self.running.lock().unwrap().remove(&key);
         Ok(match out {
-            Ok((v, text)) => {
+            Ok((v, text, png)) => {
                 let mut r = json!({"content": [{"type": "text", "text": text}], "isError": false});
+                if let Some(data) = png { r["content"].as_array_mut().unwrap().push(json!({"type": "image", "data": data, "mimeType": "image/png"})); }
                 if v.is_object() && self.protocol.lock().unwrap().as_str() >= "2025-06-18" { r["structuredContent"] = v; }
                 r
             }
@@ -174,7 +177,10 @@ impl Server {
 
     /// A PNG figure in a new file: the pathway diagram, or a line plot of given series or of a time course.
     fn png(&self, a: &Value, ctx: &Ctx) -> Result<Value, Error> {
-        let path = a["path"].as_str().filter(|p| p.to_lowercase().ends_with(".png")).ok_or_else(|| Error::value("path must end in .png."))?;
+        let path = match a["path"].as_str() {
+            Some(p) if !p.to_lowercase().ends_with(".png") => return Err(Error::value("path must end in .png.")),
+            p => p,
+        };
         let bytes = if a["kind"] == "interaction" {
             pd_export::svg_to_pixmap(&interaction_svg(&self.interaction(a)?)).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         } else if a["kind"] == "pathway" {
@@ -202,7 +208,10 @@ impl Server {
             let svg = plot_svg(a["title"].as_str().unwrap_or(""), &xl, a["yLabel"].as_str().unwrap_or(""), &x, &series);
             pd_export::svg_to_pixmap(&svg).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         }.map_err(|e| Error::runtime(e.to_string()))?;
-        Ok(json!({"written": self.put(path, bytes, true)?}))
+        // the image goes back in the reply (one render, no file to read back); a file only when path is given
+        let mut out = json!({"_png": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)});
+        if let Some(path) = path { out["written"] = json!(self.put(path, bytes, true)?); }
+        Ok(out)
     }
 
     /// Load Antimony, or SBML (`sbml` or text starting with `<`) converted as File > Import does.
@@ -677,15 +686,16 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         add("get_fit_results", "Results of a fit run in this MCP session.",
             obj(json!({"fit_id": {"type": "integer", "description": "Default: latest."}}), &[]), Box::new(|s, a, _| s.fit(&a["fit_id"])));
     }
-    add("export_png", "Draw a figure as PNG into a NEW file under the root (refuses an existing file). kind plot (default): a line \
+    add("export_png", "Draw a figure as PNG and return it as an image in the reply. With path, also write it to a NEW file under \
+        the root (refuses an existing file). kind plot (default): a line \
         chart of series you give (x: numbers, series: {name: numbers}, xLabel, yLabel, title), or without series a time course of the \
         loaded model (start, end, points, selections, values as in simulate). kind pathway: the loaded model's reaction network diagram. \
         kind interaction: the signed interaction map (values, point and orbit as in interaction_graph). \
-        Returns written (the absolute path).", obj(json!({"kind": {"enum": ["plot", "pathway", "interaction"], "default": "plot"}, "path": path_s,
+        Returns the image, and written (the absolute path) when path is given.", obj(json!({"kind": {"enum": ["plot", "pathway", "interaction"], "default": "plot"}, "path": path_s,
         "title": {"type": "string"}, "xLabel": {"type": "string"}, "yLabel": {"type": "string"}, "x": {"type": "array", "items": {"type": "number"}},
         "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}},
         "start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer"}, "selections": sel.clone(), "values": values_s.clone(),
-        "point": point_s, "orbit": orbit_s}), &["path"]),
+        "point": point_s, "orbit": orbit_s}), &[]),
         Box::new(|s, a, c| s.png(a, c)));
     add("propose_parameter_update", "Propose new Antimony with updated parameter values; returns the text and a diff. Never changes the \
         loaded model; writes a file under the root only with write:true.", obj(json!({
