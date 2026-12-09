@@ -4,7 +4,7 @@
 # Usage: scripts/package-mac.sh [VERSION]
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${1:-0.9.0}
+VERSION=${1:-0.10.0}
 APP="$ROOT/build/Hwacha.app"
 ARCH=$(uname -m)
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --locked --manifest-path "$ROOT/app/Cargo.toml"
