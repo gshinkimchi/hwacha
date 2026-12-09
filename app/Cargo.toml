@@ -45,6 +45,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 directories = "6"
 base64 = "0.22"
+getrandom = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # TLS crypto for all HTTPS (installed in main): pure Rust, replaces ring (C + assembly)
 rustls-rustcrypto = "0.1.0-pre.0"
