@@ -1,0 +1,788 @@
+//! Dispatch local bridge calls from the window's frame loop.
+use crate::{
+    app::{Action, ModelStatus, State, Tab, Task, range_for},
+    bridge::{Call, Server},
+    jobs::Job,
+    project::{Project, SliderState, TimeCourseSettings},
+    sim,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use elegance::DockLayout;
+use hwacha_engine::Error;
+use hwacha_sbml_import::biomodels;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+
+const NO_PROJECT: &str = "No project is open.";
+
+#[derive(Default)]
+pub(crate) struct Dispatcher {
+    pub server: Option<Server>,
+    active: Option<(Call, Wait, Option<String>)>,
+    queued: VecDeque<Call>,
+}
+
+enum Wait {
+    Load(Value),
+    Run(RunReply, Option<(u64, u64)>),
+    Job(Job<Value>),
+    Export(Job<Vec<u8>>, String, bool),
+    Import(Job<(String, String)>, bool),
+}
+
+enum RunReply {
+    Simulation(Task),
+    Data(Value),
+}
+
+type Reply = Result<Value, String>;
+
+enum ResultInFrame {
+    Now(Value),
+    Later(Wait),
+}
+
+use ResultInFrame::{Later, Now};
+
+pub(crate) fn poll(app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
+    for _ in 0..16 {
+        let Some(call) = app.bridge.server.as_ref().and_then(Server::try_next) else {
+            break;
+        };
+        if call.cancelled() {
+            continue;
+        }
+        if call.action == "app.status" {
+            call.reply(Ok(status(app, layout)));
+        } else {
+            app.bridge.queued.push_back(call);
+        }
+        ctx.request_repaint();
+    }
+    if let Some((call, mut wait, project)) = app.bridge.active.take() {
+        let result = if call.cancelled() {
+            wait.cancel(app, layout, ctx);
+            Some(Err("Cancelled.".into()))
+        } else if !matches!(wait, Wait::Job(_) | Wait::Export(..))
+            && project.as_deref() != app.project.as_ref().map(|p| p.id.as_str())
+        {
+            Some(Err("The active project changed.".into()))
+        } else {
+            wait.poll(app, &call)
+        };
+        match result {
+            Some(result) => call.reply(result),
+            None => {
+                let project = app.project.as_ref().map(|p| p.id.clone());
+                app.bridge.active = Some((call, wait, project));
+                return;
+            }
+        }
+    }
+
+    // UI-originated simulations and model loads use the same state as bridge calls.
+    for _ in 0..16 {
+        if app.run.is_some() || app.status == ModelStatus::Loading && app.project.is_some() {
+            return;
+        }
+        let Some(call) = app.bridge.queued.pop_front() else {
+            return;
+        };
+        if call.cancelled() {
+            continue;
+        }
+        match handle(app, layout, ctx, &call.action, &call.args) {
+            Ok(Now(value)) => call.reply(Ok(value)),
+            Ok(Later(wait)) => {
+                app.bridge.active = Some((call, wait, app.project.as_ref().map(|p| p.id.clone())));
+                ctx.request_repaint();
+                return;
+            }
+            Err(error) => call.reply(Err(error)),
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl Wait {
+    fn cancel(&self, app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
+        match self {
+            Self::Run(..) => app.act(Action::Stop, layout, ctx),
+            Self::Job(job) => job.cancel(),
+            Self::Export(job, ..) => job.cancel(),
+            Self::Import(job, ..) => job.cancel(),
+            Self::Load(_) => {}
+        }
+    }
+
+    fn poll(&mut self, app: &mut State, call: &Call) -> Option<Reply> {
+        match self {
+            Self::Load(_) if app.status == ModelStatus::Loading || app.run.is_some() => None,
+            Self::Load(value) => {
+                if value.is_null() {
+                    Some(Ok(model_result(app)))
+                } else if let ModelStatus::Error(error) = &app.status {
+                    Some(Err(error.clone()))
+                } else if let Some((_, error)) = &app.run_error {
+                    Some(Err(error.clone()))
+                } else {
+                    Some(Ok(value.take()))
+                }
+            }
+            Self::Run(reply, progress) => {
+                if app.progress != *progress {
+                    *progress = app.progress;
+                    if let Some((done, total)) = *progress {
+                        call.progress(json!({"done": done, "total": total}));
+                    }
+                }
+                if app.run.is_some() || app.status == ModelStatus::Loading {
+                    return None;
+                }
+                Some(if let Some((_, error)) = &app.run_error {
+                    Err(error.clone())
+                } else {
+                    match reply {
+                        RunReply::Simulation(task) => simulation_result(app, *task),
+                        RunReply::Data(data) => Ok(data.take()),
+                    }
+                })
+            }
+            Self::Job(job) => {
+                for progress in job.progress.try_iter() {
+                    call.progress(progress);
+                }
+                job.take()
+            }
+            Self::Export(job, filename, binary) => Some(
+                job.take()?
+                    .and_then(|bytes| export_bytes(filename, bytes, *binary)),
+            ),
+            Self::Import(job, simulate) => {
+                let (name, sbml) = match job.take()? {
+                    Ok(model) => model,
+                    Err(e) => return Some(Err(e)),
+                };
+                if let Err(e) = app.create_import(&name, sbml, true, *simulate) {
+                    return Some(Err(e));
+                }
+                let value = project_info(app.project.as_ref().unwrap());
+                *self = Self::Load(value);
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn read<T: DeserializeOwned>(args: &Value) -> Result<T, String> {
+    serde_json::from_value(args.clone()).map_err(|e| format!("Invalid arguments: {e}"))
+}
+
+pub(crate) fn required<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
+    args[field]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("Provide {field}."))
+}
+
+pub(crate) fn confirmed(args: &Value) -> Result<(), String> {
+    if args["confirm"] == true {
+        Ok(())
+    } else {
+        Err("Deletion requires confirm: true.".into())
+    }
+}
+
+fn project(app: &State) -> Result<&Project, String> {
+    app.project.as_ref().ok_or_else(|| NO_PROJECT.into())
+}
+
+fn project_info(project: &Project) -> Value {
+    json!({"id": project.id, "name": project.name})
+}
+
+fn status(app: &State, layout: &DockLayout<Tab>) -> Value {
+    json!({
+        "project": app.project.as_ref().map(project_info),
+        "task": format!("{:?}", app.task),
+        "tabs": if app.project.is_some() {
+            layout.active_tabs().into_iter().map(|tab| app.tab_label(*tab)).collect::<Vec<_>>()
+        } else { Vec::new() },
+        "theme": if app.settings.light { "light" } else { "dark" },
+        "running": app.run.is_some(),
+        "model_status": match (app.project.is_some(), &app.status) {
+            (true, ModelStatus::Loaded) => "Loaded",
+            (true, ModelStatus::Loading) => "Loading",
+            (true, ModelStatus::Error(_)) => "Error",
+            _ => "Empty",
+        },
+    })
+}
+
+fn model_result(app: &State) -> Value {
+    match &app.status {
+        ModelStatus::Error(error) => {
+            json!({"ok": false, "errors": [error], "antimony": app.editor.text})
+        }
+        _ => json!({"ok": true, "antimony": app.editor.text}),
+    }
+}
+
+fn example(app: &mut State, name: &str) -> Result<usize, String> {
+    app.examples = app.store.examples();
+    app.examples
+        .iter()
+        .position(|example| example.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("Example {name:?} was not found."))
+}
+
+fn handle(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    ctx: &egui::Context,
+    action: &str,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    match action {
+        "projects.list" => {
+            return Ok(Now(json!({"projects": app.store.list().into_iter()
+            .map(|p| json!({"id": p.id, "name": p.name, "updated": p.updated})).collect::<Vec<_>>()})));
+        }
+        "projects.create" => return create(app, args),
+        "projects.open" => {
+            let projects = app.store.list();
+            let selected = if let Some(id) = args["id"].as_str() {
+                projects.iter().find(|p| p.id == id)
+            } else {
+                let name = required(args, "name")?;
+                projects.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+            }
+            .ok_or("Project was not found.")?;
+            let p = app.store.load(&selected.id)?;
+            let info = project_info(&p);
+            app.open(p);
+            return Ok(Later(Wait::Load(info)));
+        }
+        "projects.delete" => {
+            confirmed(args)?;
+            let id = required(args, "id")?;
+            if !app.store.list().iter().any(|p| p.id == id)
+                || id.contains(['/', '\\'])
+                || matches!(id, "." | "..")
+            {
+                return Err("Project was not found.".into());
+            }
+            if app.project.as_ref().is_some_and(|p| p.id == id) {
+                app.act(Action::CloseProject, layout, ctx);
+                if app.project.is_some() {
+                    return Err("Project could not be saved.".into());
+                }
+            }
+            app.store.delete(id)?;
+            app.refresh_projects();
+            return Ok(Now(json!({"deleted": id})));
+        }
+        "examples.list" => {
+            return Ok(Now(
+                json!({"examples": app.store.examples().into_iter().map(|e| e.name).collect::<Vec<_>>()}),
+            ));
+        }
+        "biomodels.search" => {
+            let query = required(args, "query")?.to_owned();
+            return Ok(Later(Wait::Job(app.runner.spawn(move |_| {
+                let results = biomodels::search(&query)
+                    .map_err(Error::runtime)?
+                    .into_iter()
+                    .map(|h| json!({"id": h.id, "name": h.name}))
+                    .collect::<Vec<_>>();
+                Ok(json!({"results": results}))
+            }))));
+        }
+        "biomodels.open" => return download(app, required(args, "id")?, None, true),
+        "ui.show" => return show(app, layout, ctx, args),
+        _ => {}
+    }
+
+    project(app)?;
+    match action {
+        "projects.rename" => {
+            let project = app.project.as_mut().unwrap();
+            let old = std::mem::replace(&mut project.name, required(args, "name")?.trim().into());
+            let info = project_info(project);
+            if !app.save_now() {
+                app.project.as_mut().unwrap().name = old;
+                return Err("Project could not be saved.".into());
+            }
+            Ok(Now(info))
+        }
+        "projects.close" => {
+            let info = project_info(project(app)?);
+            app.act(Action::CloseProject, layout, ctx);
+            if app.project.is_some() {
+                return Err("Project could not be saved.".into());
+            }
+            Ok(Now(json!({"closed": info})))
+        }
+        "model.get" => Ok(Now(json!({"antimony": app.editor.text}))),
+        "model.set" => {
+            let text = args["antimony"].as_str().ok_or("Provide antimony.")?;
+            app.editor.replace(text.to_owned());
+            app.model_changed(0.0);
+            layout.activate(&Tab::Model);
+            Ok(Later(Wait::Load(Value::Null)))
+        }
+        "model.undo" => {
+            let redo = args["redo"] == true;
+            let changed = if redo {
+                app.editor.redo()
+            } else {
+                app.editor.undo()
+            };
+            if !changed {
+                return Err(if redo {
+                    "Nothing to redo."
+                } else {
+                    "Nothing to undo."
+                }
+                .into());
+            }
+            app.model_changed(0.0);
+            layout.activate(&Tab::Model);
+            Ok(Later(Wait::Load(Value::Null)))
+        }
+        "examples.load" => {
+            let index = example(app, required(args, "name")?)?;
+            let name = app.examples[index].name.clone();
+            app.act(Action::LoadExample(index), layout, ctx);
+            if app.status != ModelStatus::Loading {
+                return Err(format!("Could not load {name}."));
+            }
+            Ok(Later(Wait::Load(json!({"name": name}))))
+        }
+        "sim.timeCourse" | "sim.steadyState" | "sim.scan" | "sim.stochastic" => {
+            simulate(app, layout, ctx, action, args)
+        }
+        "sliders.set" | "sliders.reset" => sliders(app, layout, ctx, action, args),
+        "sliders.copyToModel" => {
+            if let Some(text) = crate::panels::slider_model_text(project(app)?, &app.editor.text) {
+                app.editor.replace(text);
+                app.model_changed(0.0);
+                Ok(Later(Wait::Load(Value::Null)))
+            } else {
+                Ok(Now(model_result(app)))
+            }
+        }
+        "history.list" => Ok(Now(json!({"runs": project(app)?.history.iter().enumerate()
+            .map(|(index, h)| json!({"index": index, "kind": h.kind, "time": h.when})).collect::<Vec<_>>()}))),
+        "history.restore" | "history.delete" => {
+            let index = args["index"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|i| *i < app.project.as_ref().unwrap().history.len())
+                .ok_or("Run was not found.")?;
+            if action == "history.delete" {
+                confirmed(args)?;
+                app.project.as_mut().unwrap().history.remove(index);
+                Ok(Now(json!({"deleted": index})))
+            } else {
+                app.act(Action::Restore(index, args["run"] == true), layout, ctx);
+                Ok(Later(Wait::Load(json!({"restored": index}))))
+            }
+        }
+        "export" => export(app, ctx, args),
+        _ => Err(format!("Unknown bridge action {action:?}.")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Create {
+    name: Option<String>,
+    antimony: Option<String>,
+    sbml: Option<String>,
+    example: Option<String>,
+    biomodels_id: Option<String>,
+    simulate: Option<bool>,
+}
+
+fn create(app: &mut State, args: &Value) -> Result<ResultInFrame, String> {
+    let args: Create = read(args)?;
+    let simulate = args.simulate.unwrap_or(true);
+    if [
+        args.antimony.is_some(),
+        args.sbml.is_some(),
+        args.example.is_some(),
+        args.biomodels_id.is_some(),
+    ]
+    .into_iter()
+    .filter(|given| *given)
+    .count()
+        > 1
+    {
+        return Err("Choose one model source.".into());
+    }
+    if let Some(id) = args.biomodels_id {
+        return download(app, &id, args.name, simulate);
+    }
+    if let Some(name) = args.example {
+        let index = example(app, &name)?;
+        let example = &app.examples[index];
+        let mut p = app.store.create(
+            args.name.as_deref().unwrap_or(&example.name),
+            &example.model()?,
+        )?;
+        if let Some((a, b, n)) = example.preset {
+            (p.time_course.start, p.time_course.end, p.time_course.points) = (a, b, n);
+        }
+        p.x_axis = example.x_axis.unwrap_or("time").into();
+        app.store.save(&p)?;
+        app.open(p);
+        if simulate {
+            app.start(Task::TimeCourse);
+        }
+    } else {
+        let sbml = args.sbml.is_some();
+        let has_model = sbml || args.antimony.is_some();
+        let text = args
+            .sbml
+            .or(args.antimony)
+            .unwrap_or_else(|| "model empty()\nend\n".into());
+        app.create_import(
+            args.name.as_deref().unwrap_or("Untitled"),
+            text,
+            sbml,
+            simulate && has_model,
+        )?;
+    }
+    Ok(Later(Wait::Load(project_info(project(app)?))))
+}
+
+fn download(
+    app: &State,
+    id: &str,
+    name: Option<String>,
+    simulate: bool,
+) -> Result<ResultInFrame, String> {
+    let id = id.to_owned();
+    Ok(Later(Wait::Import(
+        app.runner.spawn(move |_| {
+            let sbml = biomodels::download(&id).map_err(Error::runtime)?;
+            let name = name.unwrap_or_else(|| {
+                biomodels::cached()
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|(hit, _)| hit.id == id)
+                            .map(|(hit, _)| hit.name.clone())
+                    })
+                    .unwrap_or(id)
+            });
+            Ok((name, sbml))
+        }),
+        simulate,
+    )))
+}
+
+fn show(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    ctx: &egui::Context,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    let task = args["task"]
+        .as_str()
+        .map(|task| match task {
+            "TimeCourse" => Ok(Task::TimeCourse),
+            "Steady" => Ok(Task::Steady),
+            "Scan" => Ok(Task::Scan),
+            "Stochastic" => Ok(Task::Stochastic),
+            "History" => Ok(Task::History),
+            _ => Err("Unknown task."),
+        })
+        .transpose()?;
+    let tab = args["tab"]
+        .as_str()
+        .map(|label| tab_named(app, layout, label).ok_or("Unknown tab."))
+        .transpose()?;
+    let light = args["theme"]
+        .as_str()
+        .map(|theme| match theme.to_ascii_lowercase().as_str() {
+            "light" => Ok(true),
+            "dark" => Ok(false),
+            _ => Err("Theme must be light or dark."),
+        })
+        .transpose()?;
+    if let Some(t) = task {
+        app.act(Action::SetTask(t), layout, ctx);
+    }
+    if let Some(tab) = tab {
+        app.act(Action::ShowTab(tab), layout, ctx);
+    }
+    if light.is_some_and(|light| light != app.settings.light) {
+        app.act(Action::ToggleTheme, layout, ctx);
+    }
+    if args["sliders"]
+        .as_bool()
+        .is_some_and(|show| show != app.settings.show_sliders)
+    {
+        app.act(Action::ToggleSliders, layout, ctx);
+    }
+    Ok(Now(status(app, layout)))
+}
+
+fn tab_named(app: &State, layout: &DockLayout<Tab>, label: &str) -> Option<Tab> {
+    layout
+        .tabs()
+        .into_iter()
+        .copied()
+        .find(|tab| app.tab_label(*tab).eq_ignore_ascii_case(label))
+}
+
+#[derive(Deserialize)]
+struct TimeArgs {
+    start: Option<f64>,
+    end: Option<f64>,
+    points: Option<usize>,
+    selections: Option<Vec<String>>,
+    repeats: Option<usize>,
+    seed: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ScanArgs {
+    parameter: String,
+    min: f64,
+    max: f64,
+    count: usize,
+    log: Option<bool>,
+    steady: Option<bool>,
+}
+
+fn time_settings(time: &mut TimeCourseSettings, args: &TimeArgs) -> Result<(), String> {
+    time.start = args.start.unwrap_or(time.start);
+    time.end = args.end.unwrap_or(time.end);
+    time.points = args.points.unwrap_or(time.points);
+    if time.end <= time.start || time.points < 2 {
+        return Err("End must be after start and points must be at least 2.".into());
+    }
+    Ok(())
+}
+
+fn model_ready(app: &State) -> Result<(), String> {
+    if let ModelStatus::Error(error) = &app.status {
+        Err(error.clone())
+    } else {
+        Ok(())
+    }
+}
+
+fn simulate(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    ctx: &egui::Context,
+    action: &str,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    model_ready(app)?;
+    let p = app.project.as_mut().unwrap();
+    let task = match action {
+        "sim.timeCourse" => {
+            let args: TimeArgs = read(args)?;
+            let mut time = p.time_course.clone();
+            time_settings(&mut time, &args)?;
+            p.time_course = time;
+            if let Some(selections) = args.selections {
+                p.selection = selections;
+            }
+            Task::TimeCourse
+        }
+        "sim.stochastic" => {
+            let args: TimeArgs = read(args)?;
+            let (mut time, mut run) = p.stochastic.run_settings()?;
+            time_settings(&mut time, &args)?;
+            run.repeats = args.repeats.unwrap_or(run.repeats);
+            if run.repeats == 0 {
+                return Err("Repeats must be at least 1.".into());
+            }
+            run.seed = args.seed.unwrap_or(run.seed);
+            p.stochastic.restore(&time, &run);
+            Task::Stochastic
+        }
+        "sim.scan" => {
+            let args: ScanArgs = read(args)?;
+            let log = args.log.unwrap_or(false);
+            sim::scan_values(args.min, args.max, args.count, log)?;
+            if !app
+                .info
+                .as_ref()
+                .into_iter()
+                .flat_map(sim::settable)
+                .any(|(name, _, _)| name == args.parameter)
+            {
+                return Err(format!("Unknown scan parameter {:?}.", args.parameter));
+            }
+            p.scan = crate::project::ScanSettings {
+                parameter: args.parameter,
+                min: args.min,
+                max: args.max,
+                count: args.count,
+                log,
+                steady: args.steady.unwrap_or(false),
+                ..Default::default()
+            };
+            Task::Scan
+        }
+        _ => Task::Steady,
+    };
+    app.act(Action::RunTask(task), layout, ctx);
+    layout.activate(&if task == Task::Steady {
+        Tab::Steady
+    } else {
+        Tab::Plot
+    });
+    Ok(Later(Wait::Run(RunReply::Simulation(task), None)))
+}
+
+fn table(columns: &[String], rows: &[Vec<f64>]) -> Value {
+    const LIMIT: usize = 2000;
+    let sample = if rows.len() <= LIMIT {
+        rows.iter().collect::<Vec<_>>()
+    } else {
+        (0..LIMIT)
+            .map(|i| &rows[i * (rows.len() - 1) / (LIMIT - 1)])
+            .collect()
+    };
+    json!({"columns": columns, "rows": sample, "downsampled": rows.len() > LIMIT, "plotted": true})
+}
+
+fn simulation_result(app: &State, task: Task) -> Reply {
+    if task == Task::Steady {
+        return app
+            .steady
+            .as_ref()
+            .map(|steady| json!(steady))
+            .ok_or("No steady-state result.".into());
+    }
+    if task == Task::Stochastic {
+        return app
+            .stochastic
+            .as_ref()
+            .map(|(t, _, _)| table(&t.column_names, &t.rows))
+            .ok_or("No stochastic result.".into());
+    }
+    app.outcome
+        .as_ref()
+        .and_then(sim::Outcome::table)
+        .map(|t| table(&t.columns, &t.rows))
+        .ok_or("No simulation result.".into())
+}
+
+fn sliders(
+    app: &mut State,
+    layout: &mut DockLayout<Tab>,
+    ctx: &egui::Context,
+    action: &str,
+    args: &Value,
+) -> Result<ResultInFrame, String> {
+    model_ready(app)?;
+    let adjustable = app.info.as_ref().map(sim::settable).unwrap_or_default();
+    let p = app.project.as_mut().unwrap();
+    if action == "sliders.set" {
+        let changes: BTreeMap<String, f64> = read(&args["values"])?;
+        for name in changes.keys() {
+            if !adjustable.iter().any(|(id, _, _)| id == name) {
+                return Err(format!("Unknown slider {name:?}."));
+            }
+        }
+        for (name, value) in changes {
+            if let Some(slider) = p.sliders.iter_mut().find(|s| s.name == name) {
+                slider.value = value;
+                if value < slider.min || value > slider.max {
+                    (slider.min, slider.max) = range_for(value);
+                }
+            } else {
+                let (_, label, model_value) =
+                    adjustable.iter().find(|(id, _, _)| id == &name).unwrap();
+                let (min, max) = range_for(*model_value);
+                p.sliders.push(SliderState {
+                    name,
+                    label: label.clone(),
+                    value,
+                    min: min.min(value),
+                    max: max.max(value),
+                    model_value: *model_value,
+                });
+            }
+        }
+    } else {
+        let ids: Option<Vec<String>> = read(&args["ids"])?;
+        for id in ids.iter().flatten() {
+            if !p.sliders.iter().any(|s| &s.name == id) {
+                return Err(format!("Unknown slider {id:?}."));
+            }
+        }
+        for slider in &mut p.sliders {
+            if ids.as_ref().is_none_or(|ids| ids.contains(&slider.name)) {
+                slider.value = slider.model_value;
+            }
+        }
+    }
+    let values: BTreeMap<_, _> = p
+        .sliders
+        .iter()
+        .map(|s| (s.name.clone(), s.value))
+        .collect();
+    app.act(Action::SetTask(Task::TimeCourse), layout, ctx);
+    layout.activate(&Tab::Plot);
+    app.start_run(Task::TimeCourse, false, true);
+    Ok(Later(Wait::Run(
+        RunReply::Data(json!({"values": values, "plotted": true})),
+        None,
+    )))
+}
+
+fn export_bytes(filename: &str, bytes: Vec<u8>, binary: bool) -> Reply {
+    if binary {
+        Ok(json!({"filename": filename, "base64": STANDARD.encode(bytes)}))
+    } else {
+        Ok(
+            json!({"filename": filename, "text": String::from_utf8(bytes).map_err(|e| e.to_string())?}),
+        )
+    }
+}
+
+fn export(app: &State, ctx: &egui::Context, args: &Value) -> Result<ResultInFrame, String> {
+    let name = &project(app)?.name;
+    let kind = match required(args, "kind")? {
+        "antimony" => {
+            return Ok(Now(
+                json!({"filename": format!("{name}.ant"), "text": app.editor.text}),
+            ));
+        }
+        "csv" => {
+            let t = app.results_table().ok_or("No results to export.")?;
+            return Ok(Now(
+                json!({"filename": "results.csv", "text": sim::csv(&t.columns, &t.rows)}),
+            ));
+        }
+        "pdf" => {
+            return Ok(Now(export_bytes(
+                "plot.pdf",
+                crate::pdf::plot(ctx, app.plot_rect),
+                true,
+            )?));
+        }
+        "png" => return Err("PNG export requires the screenshot action.".into()),
+        "sbml" => ("sbml", "xml"),
+        "python" => ("python", "py"),
+        "sedml" => ("sedml", "sedml"),
+        "omex" => ("omex", "omex"),
+        _ => return Err("Unknown export format.".into()),
+    };
+    Ok(Later(Wait::Export(
+        app.export_job(kind.0),
+        format!("{name}.{}", kind.1),
+        kind.0 == "omex",
+    )))
+}

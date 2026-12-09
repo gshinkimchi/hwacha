@@ -683,14 +683,11 @@ impl State {
                 }
                 if ui.add(Button::new("Copy Slider Values to Model").outline())
                     .on_hover_text("Append the moved sliders to the model as a commented parameter set").clicked() {
-                    let moved: Vec<String> = p.sliders.iter().filter(|s| s.value != s.model_value).map(|s| format!("// {} = {}", s.label, num(s.value))).collect();
-                    if moved.is_empty() {
-                        elegance::Toast::new("Sliders unchanged").show(ui.ctx());
-                    } else {
-                        let mut t = self.editor.text.trim_end().to_string();
-                        t.push_str(&format!("\n\n// Parameter Set: Unnamed\n{}\n", moved.join("\n")));
-                        self.editor.replace(t);
+                    if let Some(text) = slider_model_text(p, &self.editor.text) {
+                        self.editor.replace(text);
                         reload = true;
+                    } else {
+                        elegance::Toast::new("Sliders unchanged").show(ui.ctx());
                     }
                 }
                 ui.add(TextInput::new(&mut self.slider_filter).hint("Filter parameters…").desired_width(ui.available_width()).id_salt("sfilter")).accessible_name("Filter sliders");
@@ -1108,4 +1105,11 @@ fn steady_tsv() {
 /// A 3D view's export button to its action.
 fn plot_action(k: &str, copy: CopyFeedback) -> Action {
     match k { "pdf" => Action::ExportPdf, "copy" => Action::CopyPng(copy), _ => Action::ExportPng }
+}
+
+
+pub(crate) fn slider_model_text(project: &crate::project::Project, antimony: &str) -> Option<String> {
+    let moved: Vec<_> = project.sliders.iter().filter(|s| s.value != s.model_value)
+        .map(|s| format!("// {} = {}", s.label, num(s.value))).collect();
+    (!moved.is_empty()).then(|| format!("{}\n\n// Parameter Set: Unnamed\n{}\n", antimony.trim_end(), moved.join("\n")))
 }

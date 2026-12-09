@@ -2,6 +2,7 @@
 pub mod app;
 pub mod biomodels;
 pub mod bridge;
+mod bridge_actions;
 mod editor;
 pub mod jobs;
 mod panels;

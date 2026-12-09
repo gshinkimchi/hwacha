@@ -97,6 +97,7 @@ pub(crate) fn spin(ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusi
 
 pub struct State {
     pub(crate) runner: Runner,
+    pub(crate) bridge: crate::bridge_actions::Dispatcher,
     pub(crate) store: Store,
     pub(crate) settings: Settings,
     pub(crate) project: Option<Project>,
@@ -206,6 +207,7 @@ const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S)
 impl HwachaApp {
     /// `data_dir`: where projects and settings live (None = the OS user data directory).
     pub fn new(egui: egui::Context, data_dir: Option<PathBuf>) -> HwachaApp {
+        let start_bridge = std::env::var_os("HWACHA_BRIDGE_DIR").is_some() || (!cfg!(test) && data_dir.is_none());
         let store = Store::new(data_dir);
         let settings = store.settings();
         let workspaces = workspaces::registered();
@@ -214,7 +216,7 @@ impl HwachaApp {
         right.extend((0..workspaces.len()).map(Tab::Workspace));
         let layout = DockLayout::from_node(DockNode::row(0.4, DockNode::tabs([Tab::Model]), DockNode::tabs(right)));
         let mut st = State {
-            runner: Runner::new(egui), store, settings, project: None, projects: vec![], confirm_delete: None, renaming: None,
+            bridge: Default::default(), runner: Runner::new(egui), store, settings, project: None, projects: vec![], confirm_delete: None, renaming: None,
             editor: Editor::default(), example_undo_hint: false, examples: project::examples(), task: Task::TimeCourse, info: None, status: ModelStatus::Empty,
             load_job: None, load_due: None, run_after_load: None, run: None, rerun: None, run_ms: None, run_error: None, progress: None, outcome: None,
             steady: None, stochastic: None, continuation: None, fields: HashMap::new(), var_filter: String::new(), var_group: 1, slider_filter: String::new(),
@@ -236,7 +238,18 @@ impl HwachaApp {
             },
             None => st.refresh_projects(),
         }
-        HwachaApp { layout, st, split: None }
+        let mut app = HwachaApp { layout, st, split: None };
+        if start_bridge {
+            let _ = app.start_bridge(&crate::bridge::bridge_dir());
+        }
+        app
+    }
+
+    /// Start the local app bridge in an explicit directory (also used by isolated tests).
+    pub fn start_bridge(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        let ctx = self.st.runner.egui.clone();
+        self.st.bridge.server = Some(crate::bridge::Server::start_with_wake(dir, move || ctx.request_repaint())?);
+        Ok(())
     }
 
     /// Test hooks.
@@ -377,6 +390,7 @@ impl HwachaApp {
         for a in std::mem::take(&mut st.pending) {
             st.act(a, &mut self.layout, ui.ctx());
         }
+        crate::bridge_actions::poll(st, &mut self.layout, ui.ctx());
         if st.settings.light != light { ui.ctx().request_repaint(); }
     }
 }
@@ -445,15 +459,26 @@ impl State {
         if changed { let _ =self.store.save_settings(&self.settings); }
     }
 
+    pub(crate) fn tab_label(&self, tab: Tab) -> &str {
+        match tab {
+            Tab::Model => "Model",
+            Tab::Workspace(i) => self.workspaces[i].tab_label(),
+            Tab::Plot => "Plotting",
+            Tab::Text => "Text View",
+            Tab::Plot3d => "3D",
+            Tab::Steady => "Steady State",
+        }
+    }
+
     pub(crate) fn push(&mut self, a: Action) { self.pending.push(a); }
 
     pub(crate) fn error(&self, title: &str, e: impl Into<String>) {
         Toast::new(title).tone(BadgeTone::Danger).description(e).persistent().show(&self.runner.egui);
     }
 
-    fn refresh_projects(&mut self) { self.projects = self.store.list(); }
+    pub(crate) fn refresh_projects(&mut self) { self.projects = self.store.list(); }
 
-    fn open(&mut self, mut p: Project) {
+    pub(crate) fn open(&mut self, mut p: Project) {
         self.save_now();
         // a project from before data sets: its one data file becomes the first
         if let Some((file, data)) = p.data.take() { p.datasets.insert(0, project::Dataset { file, data, ..Default::default() }); }
@@ -593,7 +618,7 @@ impl State {
         self.info.as_ref().map(sim::default_variables).unwrap_or_default()
     }
 
-    fn request(&self) -> hwacha_engine::TimeCourseRequest {
+    pub(crate) fn request(&self) -> hwacha_engine::TimeCourseRequest {
         let p = self.project.as_ref().unwrap();
         let tc = &p.time_course;
         let mut sel = self.selection();
@@ -736,7 +761,7 @@ impl State {
         }
     }
 
-    fn act(&mut self, a: Action, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
+    pub(crate) fn act(&mut self, a: Action, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
         match a {
             Action::NewProject => match self.store.create("Starter Project", project::STARTER) {
                 Ok(p) => { self.open(p); self.start(Task::TimeCourse); }
@@ -968,6 +993,10 @@ impl State {
 
     /// A new project from model text; SBML is converted to Antimony first (SPEC §5.2: on failure the text is used as it is).
     fn import_text(&mut self, name: &str, text: String, sbml: bool, simulate: bool) {
+        if let Err(e) = self.create_import(name, text, sbml, simulate) { self.error("Project could not be created", e); }
+    }
+
+    pub(crate) fn create_import(&mut self, name: &str, text: String, sbml: bool, simulate: bool) -> Result<(), String> {
         let text = if !sbml { text } else {
             match hwacha_sbml_import::sbml_to_antimony(&text) {
                 Ok(imp) => {
@@ -982,14 +1011,11 @@ impl State {
                 Err(e) => { self.error("SBML was not converted", e); text }
             }
         };
-        match self.store.create(name, &text) {
-            Ok(p) => {
-                self.open(p);
-                if simulate { self.start(Task::TimeCourse); }
-                else { self.push(Action::SetTask(Task::TimeCourse)); }
-            }
-            Err(e) => self.error("Failed to create project", e),
-        }
+        let project = self.store.create(name, &text)?;
+        self.open(project);
+        if simulate { self.start(Task::TimeCourse); }
+        else { self.push(Action::SetTask(Task::TimeCourse)); }
+        Ok(())
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -1316,15 +1342,7 @@ impl State {
 impl DockViewer for State {
     type Tab = Tab;
     fn tab(&mut self, tab: &Tab) -> DockTab {
-        let label = match tab {
-            Tab::Model => "Model".to_string(),
-            Tab::Workspace(i) => self.workspaces[*i].tab_label().to_string(),
-            Tab::Plot => "Plotting".into(),
-            Tab::Text => "Text View".into(),
-            Tab::Plot3d => "3D".into(),
-            Tab::Steady => "Steady State".into(),
-        };
-        DockTab::new(label).closable(false)
+        DockTab::new(self.tab_label(*tab)).closable(false)
     }
     fn ui(&mut self, ui: &mut egui::Ui, tab: &Tab) {
         match tab {
