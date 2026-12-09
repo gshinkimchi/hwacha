@@ -45,7 +45,7 @@ fn start_with(tag: &str, extra: &[&str]) -> (Mcp, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("hwacha-mcp-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hwacha")).args(["mcp", "--root"]).arg(&root).args(extra).env("HWACHA_DATA", root.join("data"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hwacha")).args(["mcp", "--root"]).arg(&root).args(extra).env("HWACHA_DATA", root.join("data")).env("HWACHA_BRIDGE_DIR", root.join("bridge"))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
     let (tx, lines) = channel();
@@ -90,7 +90,7 @@ fn mcp_over_stdio() {
     for n in ["load_model", "simulate", "steady_state", "mca", "parameter_scan", "val_run_all", "bifurcation_run", "model_info", "export_sbml"] {
         assert!(names.contains(&n), "{n} missing: {names:?}");
     }
-    assert!(!names.iter().any(|n| n.starts_with("ai_") || n.starts_with("script") || n.starts_with("app_")), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("ai_") || n.starts_with("script")), "{names:?}");
     for t in &tools { // a required argument the schema does not define makes the tool uncallable
         let s = &t["inputSchema"];
         assert_eq!(s["type"], "object");
@@ -324,4 +324,150 @@ fn mcp_lists_profile_and_bootstrap() {
     drop(m.stdin);
     assert!(m.child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+const APP_TOOLS: &[&str] = &[
+    "app_status", "app_projects_list", "app_projects_create", "app_projects_open",
+    "app_projects_rename", "app_projects_delete", "app_projects_close", "app_model_get",
+    "app_model_set", "app_model_undo", "app_examples_list", "app_examples_load",
+    "app_biomodels_search", "app_biomodels_open", "app_ui_show", "app_ui_labels",
+    "app_screenshot", "app_ui_screenshot", "app_click", "app_ui_click", "app_sim_time_course",
+    "app_sim_steady_state", "app_sim_scan", "app_sim_stochastic", "app_sliders_set",
+    "app_sliders_reset", "app_sliders_copy_to_model", "app_history_list", "app_history_restore",
+    "app_history_delete", "app_export", "app_calibrate_import", "app_calibrate_data",
+    "app_calibrate_parameters", "app_calibrate_run", "app_calibrate_apply", "app_calibrate_export",
+    "app_validate_run", "app_pathway_graph", "app_pathway_edit", "app_pathway_apply",
+    "app_pathway_discard", "app_bifurcation_run", "app_analyze_run", "app_annotate_run",
+    "app_annotate_apply", "app_plot3d_set", "app_graph_options",
+];
+
+#[test]
+fn app_tools_listed() {
+    let (mut m, root) = start("app-tools");
+    let result = m.rpc(1, "tools/list", json!({}));
+    let tools = result["result"]["tools"].as_array().unwrap();
+    let listed: Vec<_> = tools.iter().filter(|tool| tool["name"].as_str().unwrap().starts_with("app_")).collect();
+    assert_eq!(listed.len(), APP_TOOLS.len());
+    for name in APP_TOOLS {
+        let tool = listed.iter().find(|tool| tool["name"] == *name).unwrap_or_else(|| panic!("{name} missing"));
+        assert!(tool["description"].as_str().unwrap().ends_with(" Runs in the open Hwacha window; the user sees it happen."));
+        assert_eq!(tool["inputSchema"]["properties"]["timeoutSec"]["default"], 120);
+    }
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(root);
+
+    let (mut m, root) = start_with("app-safe", &["--safe"]);
+    let result = m.rpc(1, "tools/list", json!({}));
+    let tools = result["result"]["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|tool| tool["name"].as_str().unwrap().starts_with("app_")));
+    let error = m.rpc(2, "tools/call", json!({"name":"app_status", "arguments": {}}));
+    assert_eq!(error["error"]["code"], -32602);
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn app_tools_say_not_open() {
+    let (mut m, root) = start("app-closed");
+    for (id, name) in APP_TOOLS.iter().enumerate() {
+        let (error, result) = m.tool(id as u64 + 1, name, json!({}));
+        assert!(error, "{name}: {result}");
+        assert_eq!(result, hwacha::bridge::NOT_OPEN, "{name}");
+    }
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn app_screenshot_is_image_block() {
+    assert_app_screenshot("app-screenshot", None::<egui_kittest::wgpu::WgpuTestRenderer>);
+}
+
+#[test]
+fn app_screenshot_encodes_renderer_pixels() {
+    struct SolidFrame;
+
+    impl egui_kittest::TestRenderer for SolidFrame {
+        fn handle_delta(&mut self, delta: &mut egui::TexturesDelta) { delta.clear(); }
+
+        fn render(&mut self, _: &egui::Context, _: &egui::FullOutput) -> Result<image::RgbaImage, String> {
+            Ok(image::RgbaImage::from_pixel(1360, 860, image::Rgba([17, 34, 51, 255])))
+        }
+    }
+
+    assert_app_screenshot("app-screenshot-pixels", Some(SolidFrame));
+}
+
+fn assert_app_screenshot(tag: &str, renderer: Option<impl egui_kittest::TestRenderer + 'static>) {
+    use egui_kittest::Harness;
+    use hwacha::HwachaApp;
+    let dir = std::env::temp_dir().join(format!("hwacha-mcp-{tag}-unused-{}", std::process::id()));
+    let app = HwachaApp::new(egui::Context::default(), Some(dir.clone()));
+    let builder = Harness::builder().with_size(egui::vec2(1360.0, 860.0)).with_pixels_per_point(1.0);
+    let real = renderer.is_none();
+    let builder = if let Some(renderer) = renderer { builder.renderer(renderer) } else { builder };
+    let mut h = builder.build_ui_state(|ui, app: &mut HwachaApp| app.show(ui), app);
+    if real { h.render().expect("Screenshot renderer unavailable"); }
+    let (mut m, root) = start(tag);
+    let mut app = HwachaApp::new(h.ctx.clone(), Some(root.join("app")));
+    app.start_bridge(&root.join("bridge")).unwrap();
+    *h.state_mut() = app;
+
+    let client = std::thread::spawn(move || {
+        let result = m.rpc(1, "tools/call", json!({"name":"app_screenshot", "arguments":{"view":"window","timeoutSec":10}}));
+        drop(m.stdin);
+        assert!(m.child.wait().unwrap().success());
+        result
+    });
+    while !client.is_finished() {
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let result = client.join().unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let content = result["result"]["content"].as_array().unwrap();
+    let image = content.iter().find(|block| block["type"] == "image" && block["mimeType"] == "image/png").unwrap();
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let pixels = image::load_from_memory(&STANDARD.decode(image["data"].as_str().unwrap()).unwrap()).unwrap().to_rgba8();
+    assert_eq!(result["result"]["structuredContent"]["width"], pixels.width());
+    assert_eq!(result["result"]["structuredContent"]["height"], pixels.height());
+    if !real { assert_eq!(pixels.get_pixel(600, 400).0, [17, 34, 51, 255]); }
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn app_bridge_forwards_progress_and_cancel() {
+    let (mut m, root) = start("app-cancel");
+    let server = hwacha::bridge::Server::start(&root.join("bridge")).unwrap();
+    m.send(json!({"jsonrpc":"2.0", "id": 1, "method":"tools/call",
+        "params":{"name":"app_sim_scan", "arguments":{"timeoutSec":10}, "_meta":{"progressToken":"app-run"}}}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let call = loop {
+        if let Some(call) = server.try_next() { break call; }
+        assert!(std::time::Instant::now() < deadline, "scan did not reach the bridge");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(call.action, "sim.scan");
+    call.progress(json!({"done": 1, "total": 3}));
+    let progress: Value = serde_json::from_str(&m.lines.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+    assert_eq!(progress["method"], "notifications/progress");
+    assert_eq!(progress["params"]["progressToken"], "app-run");
+    assert!(progress["params"]["message"].as_str().unwrap().contains("\"done\":1"));
+    m.send(json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1}}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !call.cancelled() {
+        assert!(std::time::Instant::now() < deadline, "cancel did not reach the bridge");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    call.reply(Err("Cancelled.".into()));
+    assert_eq!(m.reply(1)["result"]["isError"], true);
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
 }

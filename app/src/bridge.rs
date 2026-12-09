@@ -135,7 +135,7 @@ impl Server {
             key,
         };
         fs::create_dir_all(dir)?;
-        let staging = dir.join(format!(".bridge-{}.tmp", info.key));
+        let staging = dir.join(format!(".bridge-{}-{}.tmp", std::process::id(), info.port));
         let write_info = (|| {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -306,6 +306,9 @@ pub fn call(
     on_progress: &mut dyn FnMut(Value),
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled.".into());
+    }
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -416,6 +419,15 @@ mod tests {
     fn roundtrip() {
         let dir = TestDir::new();
         let server = Server::start(dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("bridge.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         thread::scope(|s| {
             let client = s.spawn(|| invoke(dir.path()));
             let call = next(&server);

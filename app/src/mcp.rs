@@ -1,6 +1,7 @@
 //! `hwacha mcp [--root DIR]`: an MCP server (JSON-RPC 2.0, newline-delimited, stdio) over the app's
-//! registry, in process. No window, no network. Port of the engine-tool part of server/mcp_server.py;
-//! the contract is docs/MCP.md. stdout carries only protocol; logs go to stderr.
+//! registry, in process. The app tools use an authenticated localhost connection to the open window.
+//! The contract is docs/MCP.md. stdout carries only protocol; logs go to stderr.
+mod app_bridge;
 use hwacha_engine::serde_json::{self, json, Map, Value};
 use hwacha_engine::{gillespie, Ctx, Error, Registry, Session, SteadyStateRequest, Stochastic, TimeCourseRequest, Values};
 use std::collections::HashMap;
@@ -20,7 +21,14 @@ const MAX_ROWS: usize = 2000;
 const LOADS: [&str; 4] = ["load_model", "load_example", "load_biomodel", "open_project"];
 /// hidden with --safe: save_project writes the app's project store (with id it replaces a saved project's model, outside
 /// the proposal flow); calib_import_petab reads any path on disk, past the root
-const UNSAFE: [&str; 2] = ["save_project", "calib_import_petab"];
+const UNSAFE: &[&str] = &["save_project", "calib_import_petab", "app_*"];
+
+fn unsafe_tool(name: &str) -> bool {
+    UNSAFE.iter().any(|rule| match rule.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == *rule,
+    })
+}
 
 type Run = Box<dyn Fn(&Server, &Value, &Ctx) -> Result<Value, Error> + Send + Sync>;
 struct Tool { name: String, desc: String, schema: Value, run: Run }
@@ -41,7 +49,7 @@ pub fn serve(root: PathBuf, safe: bool) {
     let root = root.canonicalize().unwrap_or(root);
     let reg = hwacha::registry::build();
     let mut tools = tools(&reg);
-    if safe { tools.retain(|t| !UNSAFE.contains(&t.name.as_str())); }
+    if safe { tools.retain(|t| !unsafe_tool(&t.name)); }
     let s = Arc::new(Server { reg, root, safe, session: Arc::default(), tools, running: Mutex::default(), fits: Mutex::default(),
                               protocol: Mutex::new(PROTOCOL.into()) });
     eprintln!("[hwacha mcp] root={} tools={}", s.root.display(), s.tools.len());
@@ -92,9 +100,11 @@ impl Server {
                 *self.protocol.lock().unwrap() = asked.into();
                 Ok(json!({"protocolVersion": asked, "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "hwacha", "title": "Hwacha", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Load a model with load_model (Antimony or SBML, text or a file under the project root), load_example, load_biomodel or open_project, then simulate, \
+                    "instructions": format!("Load a model with load_model (Antimony or SBML, text or a file under the project root), load_example, load_biomodel or open_project, then simulate, \
                         analyse (steady_state, mca, parameter_scan, bifurcation_run), validate or calibrate. Model edits come back \
-                        as proposals; files are written only under the root and only with write:true."}))
+                        as proposals; files are written only under the root and only with write:true.{}", if self.safe { "" } else {
+                            " To work in the open Hwacha window, call app_status first and use the app tools."
+                        })}))
             }
             "ping" => Ok(json!({})),
             "notifications/cancelled" => {
@@ -145,7 +155,11 @@ impl Server {
                 if v.is_object() && self.protocol.lock().unwrap().as_str() >= "2025-06-18" { r["structuredContent"] = v; }
                 r
             }
-            Err(e) => { eprintln!("[hwacha mcp] {name}: {e}"); json!({"content": [{"type": "text", "text": e.to_string()}], "isError": true}) }
+            Err(e) => {
+                eprintln!("[hwacha mcp] {name}: {e}");
+                let message = if name.starts_with(app_bridge::PREFIX) { e.message } else { e.to_string() };
+                json!({"content": [{"type": "text", "text": message}], "isError": true})
+            }
         })
     }
 
@@ -748,6 +762,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         add(&tool_name(h), descs.get(h).copied().unwrap_or(&format!("Hwacha handler {h}.")),
             schemas.get(h).cloned().unwrap_or_else(|| any.clone()), Box::new(move |s, a, c| s.reg.call(h, c, a)));
     }
+    t.extend(app_bridge::tools());
     t
 }
 

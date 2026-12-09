@@ -2,7 +2,7 @@
 
 `hwacha mcp` turns the Hwacha binary into a Model Context Protocol server. An AI client you already use (Claude Code, Codex, any MCP client) can then load a model, simulate, scan, compute steady state and MCA, run bifurcation, validation, calibration and exports through Hwacha's own Rust engine.
 
-- It speaks JSON-RPC 2.0 over stdio, one JSON message per line. There are no sockets and no ports.
+- It speaks JSON-RPC 2.0 over stdio, one JSON message per line. The app bridge connects to the open window on localhost.
 - It calls the same feature registry as the app (`app/src/registry.rs`) in process, so results match the GUI.
 - It opens no window and needs no Python.
 - The code is in `app/src/mcp.rs` and the test is in `app/tests/mcp.rs`.
@@ -13,7 +13,7 @@ hwacha mcp [--root DIR] [--safe]
 
 `DIR` is the project folder that the server may read and write. The default is the current directory, which is where an MCP client starts the server. Logs go to stderr. stdout carries only protocol messages.
 
-`--safe` is how the in-app assistant runs the server: no file is ever overwritten (every write must be a new file), and `save_project` and `calib_import_petab` are not offered.
+The in-app assistant runs the server with `--safe`. This mode permits only new file writes and excludes `save_project`, `calib_import_petab` and every `app_*` tool.
 
 Where the binary is:
 
@@ -56,7 +56,7 @@ Set `command` to the path of the `hwacha` binary and `args` to `["mcp"]`. Add `"
 
 The server holds one model session. Load a model first (`load_model`, `load_example`, `load_biomodel` or `open_project`); the other tools then run against it. These four run in request order on the reader thread, so a `simulate` sent right after a load always sees the new model. A load always starts from the model's initial values.
 
-The server lists exactly these 51 tools (the `<area>_<verb>` rows come from `registry::build()`, so a feature crate added there shows up without changes here).
+The headless tools below use the server’s own session. Feature tools come from `registry::build()`.
 
 | Tool | What it does | App action |
 |---|---|---|
@@ -85,18 +85,46 @@ The server lists exactly these 51 tools (the `<area>_<verb>` rows come from `reg
 
 The calibration problem format and every handler payload are the ones in `docs/CONTRACTS.md`.
 
+## App bridge
+
+Open Hwacha and call `app_status` to see the active project, task, visible dock tabs, theme and model status. App actions use the running window’s project and settings. The user can see model edits, runs and view changes as they happen.
+
+Hwacha listens on an OS-assigned port on `127.0.0.1`. It stores the port and a random connection key in `bridge.json` under its OS data directory, with Unix permissions `0600`. Set `HWACHA_BRIDGE_DIR` in both processes to use a different discovery directory. Hwacha removes its discovery file when it exits normally. Every call authenticates with the key.
+
+When the window is closed, app tools report “The Hwacha app is not open. Open Hwacha and try again. The headless tools work without it but do not show in the window.” App calls accept `timeoutSec` from 1 to 3,600 seconds and default to 120 seconds. MCP cancellation reaches the active run through the bridge.
+
+| Tool | Arguments and result |
+|---|---|
+| `app_status` | Return the active project or null, task, visible tabs, theme, run state and model status. |
+| `app_projects_list`, `app_projects_create`, `app_projects_open` | List saved projects, create and open one, or open by `id` or `name`. Create accepts `name`, one of `antimony`, `sbml`, `example` or `biomodelsId`, and `simulate`. |
+| `app_projects_rename`, `app_projects_delete`, `app_projects_close` | Rename the active project, delete a project by `id` with `confirm: true`, or save and close the active project. |
+| `app_model_get`, `app_model_set`, `app_model_undo` | Read or replace the editor’s `antimony`. Undo or redo by setting `redo`. Edits report whether the model compiles. |
+| `app_examples_list`, `app_examples_load` | List example names or load one by `name`. |
+| `app_biomodels_search`, `app_biomodels_open` | Search by `query` or download a model by `id` and open it as a project. |
+| `app_ui_show` | Select `task`, a named dock `tab`, show or hide `sliders`, or set the `theme` to `light` or `dark`. Returns status. |
+| `app_ui_labels`, `app_click` | List visible clickable controls and their rectangles, or click by `label`. For repeated labels, use a zero-based `index` in the order listed. `kind` can be `click`, `double` or `right`. `app_ui_click` accepts the same arguments. |
+| `app_screenshot` | Capture the real window as an MCP PNG image block. Set `view` to `window`, `plot` or a dock tab label such as `3D`, `Pathway`, `Bifurcation` or `Steady State`. `app_ui_screenshot` accepts the same arguments. |
+| `app_sim_time_course`, `app_sim_stochastic` | Run and plot with optional `start`, `end` and `points`. Time course also accepts `selections`, and stochastic accepts `repeats` and `seed`. Returns columns, up to 2,000 rows and a downsampled flag. |
+| `app_sim_steady_state`, `app_sim_scan` | Display the steady-state report or scan `parameter` from `min` to `max` across `count` values. Scan also accepts `log` and `steady`. |
+| `app_sliders_set`, `app_sliders_reset`, `app_sliders_copy_to_model` | Set a `values` map or reset `ids` and rerun. Copy appends changed slider values to the editor as a commented parameter set. |
+| `app_history_list`, `app_history_restore`, `app_history_delete` | List runs, restore a run by `index` with optional `run`, or delete it by `index` with `confirm: true`. |
+| `app_calibrate_import`, `app_calibrate_data` | Import `csv` with optional `name`, or list and edit experiments by `id`. Edit mapping, conditions, excluded rows and missing values. Removing an experiment requires `confirm: true`. |
+| `app_calibrate_parameters`, `app_calibrate_run` | Edit the fitted parameters or reset to suggested values. Run with optional `preset`, `method` and `objective`. |
+| `app_calibrate_apply`, `app_calibrate_export` | Apply the latest fit to the editor or export it as `json`, `trajectories` or a Python `script`. |
+| `app_validate_run` | Run validation and return its reports. Accepts optional validation `tools` and measurement `csv`. |
+| `app_pathway_graph`, `app_pathway_edit`, `app_pathway_apply`, `app_pathway_discard` | Read the graph, stage `ops` with a diff and validation, apply the edit or discard it. Species and reaction removals require `confirm: true`. |
+| `app_bifurcation_run` | Run continuation with `parameter`, `min`, `max` and optional `direction`, `switch`, `maxPoints` and `maxStep`. |
+| `app_analyze_run` | Run the Analyze workspace with `kind` set to `map` or `frequencyResponse`. |
+| `app_annotate_run`, `app_annotate_apply` | List suggested annotations or apply the first identity suggestion to the specified `ids` or to all eligible elements. |
+| `app_plot3d_set`, `app_graph_options` | Select `series` or `trajectory` and optional `axes`. Set `lineWidth`, styles by `series` name, `logX`, `logY`, `grid` and `yRange`. A null `yRange` restores autoscaling. |
+| `app_export` | Export `sbml`, `antimony`, `python`, `sedml`, `omex`, `csv`, `png` or `pdf`. Returns a filename and text, base64 or an MCP image block. |
+
 ## Safety
 
-- There is no shell tool and no script tool. Handlers named `script.*` and `ai.*` are never exposed. Hwacha's own assistant is not needed by an outside AI.
-- File reads and writes stay inside the root. Paths that resolve outside it are refused, including `..` and symlinks. The one exception is `save_project`, which writes the app's own project store (the OS data folder; `HWACHA_DATA` overrides it), only when called.
-- Model edits come back as proposals. `propose_parameter_update` and `pathway_edit` never change the loaded model. A file is written only when the call asks for it (`write: true`, `path`, `csv`), and only under the root.
-- Tool failures return `isError: true` with the engine's message. The server never returns a made-up value in place of a failure.
-
-## Not available
-
-- Plot PNG export. The app crops a screenshot of its window; with no window there is nothing to capture. `simulate` with `csv`, or the returned rows, carry the same data.
-- The open window. The server is its own process with its own session: it does not see unsaved edits in a running app, and the app does not see the server's model until it is saved with `save_project` and opened there.
-- The Scripts tab and the assistant (`script.*`, `ai.*`), by design.
+- `--safe` hides the app bridge. Normal app tools can make changes in the open project, including to the editor and saved project list.
+- Headless tools resolve file arguments under `--root`, including symlinks. `save_project` writes to the app’s own project store, which `HWACHA_DATA` can override.
+- The headless `propose_parameter_update` and `pathway_edit` tools return proposals. Headless file exports write when the call specifies an output using `write`, `path` or `csv`.
+- Tool failures return `isError: true` with the error message. Shell, Scripts tab and assistant handlers are outside this interface.
 
 ## Protocol notes
 
@@ -108,4 +136,4 @@ The calibration problem format and every handler payload are the ones in `docs/C
 - A result over 4 MB is returned as an error that asks for less data. Clients drop a server that writes a very long line.
 - On Windows, the binary is a GUI-subsystem program. Stdio works when the client starts it with pipes, which is what MCP clients do.
 
-Test: `cargo test --manifest-path app/Cargo.toml --test mcp`.
+Run `cargo test --release --test mcp --test bridge` from `app/` to exercise both interfaces.

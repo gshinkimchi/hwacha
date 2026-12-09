@@ -28,13 +28,14 @@ pub(crate) struct Dispatcher {
 }
 
 enum Wait {
-    Load(Value),
+    Load(Value, bool),
     Run(RunReply, Option<(u64, u64)>),
     Job(Job<Value>),
     Export(Job<Vec<u8>>, String, bool),
     Import(Job<(String, String)>, bool),
     Click(Value),
     Capture(Tab, bool, bool),
+    Pdf,
     Screenshot(mpsc::Receiver<Reply>),
     Workspace(usize),
 }
@@ -118,24 +119,32 @@ pub(crate) fn poll(app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Co
 impl Wait {
     fn cancel(&self, app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context) {
         match self {
-            Self::Run(..) => app.act(Action::Stop, layout, ctx),
+            Self::Run(..) | Self::Load(_, true) => app.act(Action::Stop, layout, ctx),
             Self::Job(job) => job.cancel(),
             Self::Workspace(index) => app.workspaces[*index].bridge_cancel(),
             Self::Export(job, ..) => job.cancel(),
             Self::Import(job, ..) => job.cancel(),
-            Self::Load(_) | Self::Click(_) | Self::Capture(..) | Self::Screenshot(_) => {}
+            Self::Load(_, false)
+            | Self::Click(_)
+            | Self::Capture(..)
+            | Self::Pdf
+            | Self::Screenshot(_) => {}
         }
     }
 
     fn poll(&mut self, app: &mut State, ctx: &egui::Context, call: &Call) -> Option<Reply> {
         match self {
-            Self::Load(_) if app.status == ModelStatus::Loading || app.run.is_some() => None,
-            Self::Load(value) => {
+            Self::Load(_, run)
+                if app.status == ModelStatus::Loading || *run && app.run.is_some() =>
+            {
+                None
+            }
+            Self::Load(value, run) => {
                 if value.is_null() {
                     Some(Ok(model_result(app)))
                 } else if let ModelStatus::Error(error) = &app.status {
                     Some(Err(error.clone()))
-                } else if let Some((_, error)) = &app.run_error {
+                } else if *run && let Some((_, error)) = &app.run_error {
                     Some(Err(error.clone()))
                 } else {
                     Some(Ok(value.take()))
@@ -200,6 +209,11 @@ impl Wait {
                 ));
                 None
             }
+            Self::Pdf => Some(if app.plot_rect.is_positive() {
+                export_bytes("plot.pdf", crate::pdf::plot(ctx, app.plot_rect), true)
+            } else {
+                Err("No plot to export. Run a simulation first.".into())
+            }),
             Self::Screenshot(receiver) => match receiver.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -216,7 +230,7 @@ impl Wait {
                     return Some(Err(e));
                 }
                 let value = project_info(app.project.as_ref().unwrap());
-                *self = Self::Load(value);
+                *self = Self::Load(value, *simulate);
                 None
             }
         }
@@ -310,7 +324,7 @@ fn handle(
             let p = app.store.load(&selected.id)?;
             let info = project_info(&p);
             app.open(p);
-            return Ok(Later(Wait::Load(info)));
+            return Ok(Later(Wait::Load(info, false)));
         }
         "projects.delete" => {
             confirmed(args)?;
@@ -374,10 +388,10 @@ fn handle(
             }
             project(app)?;
             let plot = view.eq_ignore_ascii_case("plot");
-            let tab = if plot {
-                Tab::Plot
-            } else {
-                tab_named(app, layout, view).ok_or("Unknown screenshot view.")?
+            let tab = match view.to_ascii_lowercase().as_str() {
+                "plot" => Tab::Plot,
+                "steady" => Tab::Steady,
+                _ => tab_named(app, layout, view).ok_or("Unknown screenshot view.")?,
             };
             layout.activate(&tab);
             return Ok(Later(Wait::Capture(tab, plot, false)));
@@ -412,7 +426,7 @@ fn handle(
             app.editor.replace(text.to_owned());
             app.model_changed(0.0);
             layout.activate(&Tab::Model);
-            Ok(Later(Wait::Load(Value::Null)))
+            Ok(Later(Wait::Load(Value::Null, false)))
         }
         "model.undo" => {
             let redo = args["redo"] == true;
@@ -431,7 +445,7 @@ fn handle(
             }
             app.model_changed(0.0);
             layout.activate(&Tab::Model);
-            Ok(Later(Wait::Load(Value::Null)))
+            Ok(Later(Wait::Load(Value::Null, false)))
         }
         "examples.load" => {
             let index = example(app, required(args, "name")?)?;
@@ -440,7 +454,10 @@ fn handle(
             if app.status != ModelStatus::Loading {
                 return Err(format!("Could not load {name}."));
             }
-            Ok(Later(Wait::Load(json!({"name": name}))))
+            Ok(Later(Wait::Load(
+                json!({"name": name}),
+                app.settings.auto_simulate,
+            )))
         }
         "sim.timeCourse" | "sim.steadyState" | "sim.scan" | "sim.stochastic" => {
             simulate(app, layout, ctx, action, args)
@@ -450,7 +467,7 @@ fn handle(
             if let Some(text) = crate::panels::slider_model_text(project(app)?, &app.editor.text) {
                 app.editor.replace(text);
                 app.model_changed(0.0);
-                Ok(Later(Wait::Load(Value::Null)))
+                Ok(Later(Wait::Load(Value::Null, false)))
             } else {
                 Ok(Now(model_result(app)))
             }
@@ -469,23 +486,33 @@ fn handle(
                 Ok(Now(json!({"deleted": index})))
             } else {
                 app.act(Action::Restore(index, args["run"] == true), layout, ctx);
-                Ok(Later(Wait::Load(json!({"restored": index}))))
+                Ok(Later(Wait::Load(
+                    json!({"restored": index}),
+                    args["run"] == true,
+                )))
             }
         }
         "graph.options" => graph_options(app, layout, args),
         "plot3d.set" => plot3d(app, layout, ctx, args),
         action if action.contains('.') => workspace(app, layout, ctx, action, args),
-        "export" if args["kind"] == "png" => {
+        "export" if matches!(args["kind"].as_str(), Some("png" | "pdf")) => {
             let tab = layout
                 .active_tabs()
                 .into_iter()
                 .copied()
-                .find(|tab| matches!(tab, Tab::Plot | Tab::Plot3d | Tab::Steady))
+                .find(|tab| {
+                    app.plot_rect.is_positive()
+                        && matches!(tab, Tab::Plot | Tab::Plot3d | Tab::Steady)
+                })
                 .unwrap_or(Tab::Plot);
             layout.activate(&tab);
-            Ok(Later(Wait::Capture(tab, true, true)))
+            if args["kind"] == "pdf" {
+                Ok(Later(Wait::Pdf))
+            } else {
+                Ok(Later(Wait::Capture(tab, true, true)))
+            }
         }
-        "export" => export(app, ctx, args),
+        "export" => export(app, args),
         _ => Err(format!("Unknown bridge action {action:?}.")),
     }
 }
@@ -550,7 +577,7 @@ fn create(app: &mut State, args: &Value) -> Result<ResultInFrame, String> {
             simulate && has_model,
         )?;
     }
-    Ok(Later(Wait::Load(project_info(project(app)?))))
+    Ok(Later(Wait::Load(project_info(project(app)?), simulate)))
 }
 
 fn download(
@@ -847,7 +874,7 @@ fn export_bytes(filename: &str, bytes: Vec<u8>, binary: bool) -> Reply {
     }
 }
 
-fn export(app: &State, ctx: &egui::Context, args: &Value) -> Result<ResultInFrame, String> {
+fn export(app: &State, args: &Value) -> Result<ResultInFrame, String> {
     let name = &project(app)?.name;
     let kind = match required(args, "kind")? {
         "antimony" => {
@@ -860,13 +887,6 @@ fn export(app: &State, ctx: &egui::Context, args: &Value) -> Result<ResultInFram
             return Ok(Now(
                 json!({"filename": "results.csv", "text": sim::csv(&t.columns, &t.rows)}),
             ));
-        }
-        "pdf" => {
-            return Ok(Now(export_bytes(
-                "plot.pdf",
-                crate::pdf::plot(ctx, app.plot_rect),
-                true,
-            )?));
         }
         "sbml" => ("sbml", "xml"),
         "python" => ("python", "py"),

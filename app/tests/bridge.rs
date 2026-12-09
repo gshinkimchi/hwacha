@@ -153,6 +153,11 @@ fn export_csv_and_antimony() {
     window.invoke("sim.timeCourse", json!({}));
     let csv = window.invoke("export", json!({"kind": "csv"}));
     assert!(csv["text"].as_str().unwrap().starts_with("time,"));
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let pdf = window.invoke("export", json!({"kind": "pdf"}));
+    let bytes = STANDARD.decode(pdf["base64"].as_str().unwrap()).unwrap();
+    assert!(bytes.starts_with(b"%PDF-1.4"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("inf"));
     assert_eq!(
         window.invoke("export", json!({"kind": "antimony"}))["text"],
         window.invoke("model.get", json!({}))["antimony"]
@@ -344,4 +349,50 @@ fn plot3d_trajectory_axes() {
     assert_eq!(result["axes"], json!(["v", "w", "u"]));
     assert!(window.harness.state().shows(hwacha::Tab::Plot3d));
     assert!(!hwacha::plot3d::geometry(&window.harness.ctx, "lines").is_empty());
+}
+
+#[test]
+fn analyze_runs() {
+    let mut window = Window::new("analyze");
+    assert_eq!(
+        window.invoke(
+            "model.set",
+            json!({"antimony": "J1: -> S; k; J2: S -> ; loss*S; k=1; loss=0.2; S=0;"})
+        )["ok"],
+        true
+    );
+    let map = window.invoke("analyze.run", json!({"kind": "map"}));
+    assert!(
+        map["nodes"]
+            .as_array()
+            .is_some_and(|nodes| !nodes.is_empty())
+    );
+    let response = window.invoke("analyze.run", json!({"kind": "frequencyResponse"}));
+    assert!(
+        response["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
+}
+
+#[test]
+fn annotate_applies_suggestion() {
+    let mut window = Window::new("annotate");
+    let source = "model example()\n  species ATP; ATP = 1;\nend\n";
+    assert_eq!(
+        window.invoke("model.set", json!({"antimony": source}))["ok"],
+        true
+    );
+    let review = window.invoke("annotate.run", json!({}));
+    let atp = review["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["id"] == "ATP")
+        .unwrap();
+    assert!(!atp["suggestions"].as_array().unwrap().is_empty());
+    let applied = window.invoke("annotate.apply", json!({"ids": ["ATP"]}));
+    assert_eq!(applied["applied"], json!(["ATP"]));
+    assert_ne!(applied["antimony"], source);
+    assert_eq!(window.invoke("model.undo", json!({}))["antimony"], source);
 }
