@@ -54,6 +54,7 @@ impl Workspace for Interaction {
         if action != "run" { return Err(format!("Unknown analysis action {action:?}.")); }
         let method = match crate::bridge_actions::required(args, "kind")?.to_ascii_lowercase().as_str() {
             "map" | "interaction map" | "interactionmap" => {
+                self.map.poll();
                 if self.map.job.is_some() { return Err("An interaction map is already running.".into()); }
                 self.map.start(ctx);
                 Method::Map

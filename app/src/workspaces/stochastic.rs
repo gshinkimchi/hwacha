@@ -50,6 +50,23 @@ pub fn run(ctx: &Ctx, source: &str, mut req: TimeCourseRequest, traces: usize, e
 }
 
 impl Settings {
+    pub(crate) fn configure_run(
+        &mut self, start: Option<f64>, end: Option<f64>, points: Option<usize>, repeats: Option<usize>, seed: Option<u64>,
+    ) -> Result<(), String> {
+        let mut configured = self.clone();
+        if let Some(start) = start { configured.start = start.to_string(); }
+        if let Some(end) = end { configured.end = end.to_string(); }
+        if let Some(points) = points { configured.points = points.to_string(); }
+        if let Some(repeats) = repeats { configured.runs = repeats.to_string(); }
+        if let Some(seed) = seed {
+            configured.seed = seed.to_string();
+            configured.random = false;
+        }
+        configured.run_settings()?;
+        *self = configured;
+        Ok(())
+    }
+
     pub(crate) fn run_settings(&self) -> Result<(TimeCourseSettings, StochasticRunSettings), String> {
         let f = |s: &str, what: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(format!("{what} is not a number"));
         let (start, end) = (f(&self.start, "Start time")?, f(&self.end, "End time")?);

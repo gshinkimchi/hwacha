@@ -851,7 +851,7 @@ impl State {
         let top = ui.cursor().min;
         plot_styled(ui, "results_plot", &x, y, &series, self.project.as_ref());
         // the whole widget, axes and their labels included (response.rect is only the data area)
-        self.plot_rect = egui::Rect::from_min_max(top, ui.min_rect().max);
+        self.record_plot_rect(egui::Rect::from_min_max(top, ui.min_rect().max));
     }
 
     /// The selected stochastic series and their graph options, shared by the Plotting and 3D tabs.
@@ -881,7 +881,7 @@ impl State {
         self.plot_options(ui, id, &rows, false);
         let top = ui.cursor().min;
         plot_styled(ui, id, &x, "molecules", &series, self.project.as_ref());
-        self.plot_rect = egui::Rect::from_min_max(top, ui.min_rect().max);
+        self.record_plot_rect(egui::Rect::from_min_max(top, ui.min_rect().max));
     }
 
     /// The 3D results tab: the plotted series drawn in depth.
@@ -914,7 +914,7 @@ impl State {
         let opts = self.trajectory_variables();
         let traj = table.map(|t| (t, opts.as_slice()));
         let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Lines { x: &x, z, series: &series, traj }) else { return };
-        self.plot_rect = r.rect;
+        self.record_plot_rect(r.rect);
         if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
         // a newly chosen variable the run did not keep (unticked in Y Axis): run again with it (request() adds self.traj)
         if !stochastic && r.traj != self.traj {
@@ -1016,7 +1016,7 @@ impl State {
         if let Some((Task::Steady, e)) = &self.run_error { Callout::new(CalloutTone::Danger).title("Run failed").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {}); }
         let Some(ss) = self.steady.clone() else { return Self::empty(ui, "No steady state yet. Open Steady and press Compute (⌘↵).") };
         if let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Steady(&ss)) {
-            self.plot_rect = r.rect;
+            self.record_plot_rect(r.rect);
             if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
             return;
         }

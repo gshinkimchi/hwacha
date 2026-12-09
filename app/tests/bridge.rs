@@ -92,6 +92,22 @@ fn sim_time_course_plots() {
 }
 
 #[test]
+fn sim_steady_state_returns_report_and_table() {
+    let mut window = Window::new("steady-report");
+    window.example("Simple Three Step Pathway");
+    let result = window.invoke("sim.steadyState", json!({}));
+    let concentrations = result["concentrations"].as_array().unwrap();
+    assert!(!concentrations.is_empty());
+    assert_eq!(result["columns"], json!(["concentration"]));
+    assert_eq!(result["plotted"], true);
+    assert_eq!(result["downsampled"], false);
+    for (index, species) in concentrations.iter().enumerate() {
+        assert_eq!(result["rowNames"][index], species["name"]);
+        assert_eq!(result["rows"][index][0], species["value"]);
+    }
+}
+
+#[test]
 fn model_set_bad_text_reports_errors() {
     let mut window = Window::new("bad-model");
     let bad = window.invoke("model.set", json!({"antimony": "model !!??"}));
@@ -210,6 +226,17 @@ fn screenshot_window_and_plot() {
     let (width, height) = screenshot(&mut window, "window");
     let (plot_width, plot_height) = screenshot(&mut window, "plot");
     assert!(plot_width < width && plot_height < height);
+}
+
+#[test]
+fn plot_exports_require_a_rendered_plot() {
+    let mut window = Window::new("missing-plot");
+    for kind in ["png", "pdf"] {
+        assert_eq!(
+            window.call("export", json!({"kind": kind})),
+            Err("No plot to export. Run a simulation first.".into())
+        );
+    }
 }
 
 #[test]

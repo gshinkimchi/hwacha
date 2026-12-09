@@ -406,6 +406,7 @@ impl Workspace for Bifurcation {
     fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &Value) -> Result<Option<Value>, String> {
         use crate::bridge_actions::{read, required};
         if action != "run" { return Err(format!("Unknown bifurcation action {action:?}.")); }
+        self.poll();
         if self.job.is_some() { return Err("Bifurcation is already running.".into()); }
         let parameter = required(args, "parameter")?;
         let min: f64 = read(&args["min"])?;

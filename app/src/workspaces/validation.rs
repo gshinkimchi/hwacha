@@ -345,6 +345,7 @@ impl Workspace for Validate {
     fn bridge_start(&mut self, ctx: &mut AppCtx, action: &str, args: &Value) -> Result<Option<Value>, String> {
         use crate::bridge_actions::read;
         if action != "run" { return Err(format!("Unknown validation action {action:?}.")); }
+        self.poll();
         if self.job.is_some() { return Err("Validation is already running.".into()); }
         let ids: Option<Vec<String>> = read(&args["tools"])?;
         let csv: Option<String> = read(&args["csv"])?;

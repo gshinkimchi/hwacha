@@ -216,6 +216,7 @@ impl BodePanel {
 
     pub(super) fn bridge_run(&mut self, ctx: &AppCtx) -> Result<(), String> {
         self.refresh_model(ctx);
+        self.poll(ctx.runner.egui.cumulative_frame_nr());
         if self.job.is_some() { return Err("A frequency response is already running.".into()); }
         let choices = self.choices.as_ref().ok_or("Load a valid model first.")?;
         let (inputs, request) = self.settings.request(choices, ctx)?;

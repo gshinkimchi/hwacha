@@ -240,7 +240,11 @@ impl HwachaApp {
         }
         let mut app = HwachaApp { layout, st, split: None };
         if start_bridge {
-            let _ = app.start_bridge(&crate::bridge::bridge_dir());
+            let ctx = app.st.runner.egui.clone();
+            app.st.bridge.startup = std::thread::Builder::new().name("hwacha-bridge-startup".into()).spawn(move || {
+                let wake = ctx.clone();
+                crate::bridge::Server::start_with_wake(&crate::bridge::bridge_dir(), move || wake.request_repaint())
+            }).ok();
         }
         app
     }
@@ -348,6 +352,7 @@ impl HwachaApp {
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 12 }))
             .show(ui, |ui| { let c = ui.ctx().clone(); st.with_ai(&c, |ai, ctx| ai.bar(ui, ctx)) }).inner);
         st.bridge.tab_rects.clear();
+        st.bridge.plot_rect = None;
         let dock = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
             if st.project.is_some() {
                 // tabs stay where the app puts them. elegance's dock has no switch to turn tab dragging off, so a
@@ -487,6 +492,11 @@ impl State {
 
     pub(crate) fn push(&mut self, a: Action) { self.pending.push(a); }
 
+    pub(crate) fn record_plot_rect(&mut self, rect: egui::Rect) {
+        self.plot_rect = rect;
+        self.bridge.plot_rect = Some(rect);
+    }
+
     pub(crate) fn error(&self, title: &str, e: impl Into<String>) {
         Toast::new(title).tone(BadgeTone::Danger).description(e).persistent().show(&self.runner.egui);
     }
@@ -495,6 +505,7 @@ impl State {
 
     pub(crate) fn open(&mut self, mut p: Project) {
         self.save_now();
+        crate::bridge_actions::project_changing(self);
         // a project from before data sets: its one data file becomes the first
         if let Some((file, data)) = p.data.take() { p.datasets.insert(0, project::Dataset { file, data, ..Default::default() }); }
         self.settings.last_project = Some(p.id.clone());
@@ -750,6 +761,7 @@ impl State {
     }
 
     fn discard_run(&mut self) {
+        crate::bridge_actions::run_stopped(self);
         if let Some(r) = self.run.take() { r.job.cancel(); }
         self.load_job = None;
         self.load_due = None;
@@ -833,6 +845,7 @@ impl State {
             }
             Action::CloseProject => {
                 if !self.save_now() { self.error("Project not closed: it could not be saved", "Fix the problem above and try again."); return; }
+                crate::bridge_actions::project_changing(self);
                 self.discard_run();
                 self.project = None;
                 self.settings.last_project = None;
@@ -848,6 +861,7 @@ impl State {
             Action::Run => self.start(self.task),
             Action::RunTask(t) => { self.act(Action::SetTask(t), layout, ctx); self.start(t); }
             Action::Stop => {
+                crate::bridge_actions::run_stopped(self);
                 self.rerun = None;
                 self.run_after_load = None;
                 match &self.run {
@@ -874,26 +888,7 @@ impl State {
             Action::LoadExample(i) => {
                 let ex = &self.examples[i];
                 let text = match ex.model() { Ok(t) => t, Err(e) => return self.error("Failed to load example", e) };
-                let (preset, x) = (ex.preset, ex.x_axis);
-                let replaced = self.editor.text != text;
-                self.editor.replace(text);
-                if let Some(p) = &mut self.project {
-                    if let Some((a, b, n)) = preset { (p.time_course.start, p.time_course.end, p.time_course.points) = (a, b, n); }
-                    p.x_axis = x.unwrap_or("time").into();
-                    p.selection.clear();
-                }
-                self.info = None; // the old model's variables no longer apply
-                self.fields.clear();
-                // nor do its results: no tab may show the previous model's run (#26)
-                self.discard_run();
-                (self.outcome, self.steady, self.stochastic) = (None, None, None);
-                self.model_changed(0.0);
-                self.example_undo_hint = replaced;
-                layout.activate(&Tab::Model);
-                if replaced { ctx.memory_mut(|m| m.request_focus(Editor::id())); }
-                ctx.request_repaint();
-                // loading is not running (#7); with the preference on, run the panel in use, never a fixed time course (#26)
-                if self.settings.auto_simulate { self.start(self.task); }
+                self.load_example(text, ex.preset, ex.x_axis, layout, ctx);
             }
             Action::Restore(i, run_again) => {
                 let Some(p) = &mut self.project else { return };
@@ -1008,24 +1003,38 @@ impl State {
 
     /// A new project from model text; SBML is converted to Antimony first (SPEC §5.2: on failure the text is used as it is).
     fn import_text(&mut self, name: &str, text: String, sbml: bool, simulate: bool) {
-        if let Err(e) = self.create_import(name, text, sbml, simulate) { self.error("Project could not be created", e); }
+        if let Err(e) = self.create_import(name, text, sbml, simulate) { self.error("Failed to create project", e); }
     }
 
-    pub(crate) fn create_import(&mut self, name: &str, text: String, sbml: bool, simulate: bool) -> Result<(), String> {
-        let text = if !sbml { text } else {
-            match hwacha_sbml_import::sbml_to_antimony(&text) {
-                Ok(imp) => {
-                    if !imp.warnings.is_empty() {
-                        let n = imp.warnings.len();
-                        let more = if n > 6 { format!("\n…and {} more.", n - 6) } else { String::new() };
-                        Toast::new(format!("Imported {name} with {n} note{}", if n == 1 { "" } else { "s" })).tone(BadgeTone::Warning)
-                            .description(format!("{}{more}", imp.warnings[..n.min(6)].join("\n"))).persistent().show(&self.runner.egui);
-                    }
-                    imp.antimony
-                }
-                Err(e) => { self.error("SBML was not converted", e); text }
+    pub(crate) fn load_example(
+        &mut self, text: String, preset: Option<(f64, f64, usize)>, x_axis: Option<&str>,
+        layout: &mut DockLayout<Tab>, ctx: &egui::Context,
+    ) {
+        let replaced = self.editor.text != text;
+        self.editor.replace(text);
+        if let Some(p) = &mut self.project {
+            if let Some((start, end, points)) = preset {
+                (p.time_course.start, p.time_course.end, p.time_course.points) = (start, end, points);
             }
-        };
+            p.x_axis = x_axis.unwrap_or("time").into();
+            p.selection.clear();
+        }
+        self.info = None; // the old model's variables no longer apply
+        self.fields.clear();
+        // nor do its results: no tab may show the previous model's run (#26)
+        self.discard_run();
+        (self.outcome, self.steady, self.stochastic) = (None, None, None);
+        self.model_changed(0.0);
+        self.example_undo_hint = replaced;
+        layout.activate(&Tab::Model);
+        if replaced { ctx.memory_mut(|m| m.request_focus(Editor::id())); }
+        ctx.request_repaint();
+        // With the preference on, run the panel in use (#26).
+        if self.settings.auto_simulate { self.start(self.task); }
+    }
+
+    fn create_import(&mut self, name: &str, text: String, sbml: bool, simulate: bool) -> Result<(), String> {
+        let text = if sbml { import_sbml(&self.runner.egui, name, text) } else { text };
         let project = self.store.create(name, &text)?;
         self.open(project);
         if simulate { self.start(Task::TimeCourse); }
@@ -1354,6 +1363,24 @@ impl State {
     }
 }
 
+pub(crate) fn import_sbml(ctx: &egui::Context, name: &str, text: String) -> String {
+    match hwacha_sbml_import::sbml_to_antimony(&text) {
+        Ok(imp) => {
+            if !imp.warnings.is_empty() {
+                let n = imp.warnings.len();
+                let more = if n > 6 { format!("\n…and {} more.", n - 6) } else { String::new() };
+                Toast::new(format!("Imported {name} with {n} note{}", if n == 1 { "" } else { "s" })).tone(BadgeTone::Warning)
+                    .description(format!("{}{more}", imp.warnings[..n.min(6)].join("\n"))).persistent().show(ctx);
+            }
+            imp.antimony
+        }
+        Err(error) => {
+            Toast::new("SBML was not converted").tone(BadgeTone::Danger).description(error).persistent().show(ctx);
+            text
+        }
+    }
+}
+
 impl DockViewer for State {
     type Tab = Tab;
     fn tab(&mut self, tab: &Tab) -> DockTab {
@@ -1362,7 +1389,6 @@ impl DockViewer for State {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &Tab) {
         if self.bridge.server.is_some() {
             self.bridge.tab_rects.insert(*tab, ui.clip_rect());
-            if matches!(tab, Tab::Plot | Tab::Plot3d | Tab::Steady) { self.plot_rect = egui::Rect::NOTHING; }
         }
         match tab {
             Tab::Model => self.model_tab(ui),
@@ -1519,6 +1545,58 @@ mod tests {
         h.get_by_label("Simulate").click();
         settle(&mut h);
         assert!(!h.state().plotted().is_empty(), "{:?}", h.state().run_error());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bridge_queues_behind_a_run_and_handles_a_closed_project() {
+        use super::{HwachaApp, Task};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("hwacha-bridge-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, app: &mut Option<HwachaApp>| {
+                app.get_or_insert_with(|| HwachaApp::new(ui.ctx().clone(), Some(dir.join("data"))))
+                    .show(ui);
+            },
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state_mut().as_mut().unwrap().is_busy() {
+            assert!(Instant::now() < deadline, "starter model did not load");
+            h.step();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let app = h.state_mut().as_mut().unwrap();
+        app.start_bridge(&dir).unwrap();
+        let session = app.st.runner.session.clone();
+        let held_session = session.lock().unwrap();
+        app.run_task(Task::TimeCourse);
+        h.step();
+
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| crate::bridge::call(
+                &dir, "sim.timeCourse", &serde_json::json!({"points": 35}),
+                Duration::from_secs(5), &mut |_| {}, &AtomicBool::new(false),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                h.step();
+                let app = h.state().as_ref().unwrap();
+                assert!(app.st.run.is_some(), "the first run must still be active");
+                assert!(!client.is_finished(), "the second run must wait");
+                if app.st.bridge.has_queued_call() { break; }
+                assert!(Instant::now() < deadline, "the second run did not reach the queue");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            h.state_mut().as_mut().unwrap().close_project();
+            h.step();
+            assert_eq!(client.join().unwrap(), Err("No project is open.".into()));
+        });
+        drop(held_session);
+        drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -70,6 +70,10 @@ impl Call {
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
 }
 
 pub struct Server {
@@ -144,7 +148,13 @@ impl Server {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            serde_json::to_writer(options.open(&staging)?, &info)?;
+            let file = options.open(&staging)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            serde_json::to_writer(file, &info)?;
             fs::rename(&staging, dir.join("bridge.json"))
         })();
         if write_info.is_err() {
@@ -454,11 +464,13 @@ mod tests {
         )
         .unwrap();
         let mut line = String::new();
-        BufReader::new(socket).read_line(&mut line).unwrap();
+        let mut reader = BufReader::new(socket);
+        reader.read_line(&mut line).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&line).unwrap()["error"],
             "Bad bridge key."
         );
+        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
         assert!(server.try_next().is_none());
     }
 
@@ -487,8 +499,10 @@ mod tests {
         let server = Server::start(dir.path()).unwrap();
         thread::scope(|s| {
             let client = s.spawn(|| invoke(dir.path()));
-            drop(next(&server));
+            let pending = next(&server);
+            drop(server);
             assert!(client.join().unwrap().unwrap_err().contains("closed"));
+            drop(pending);
         });
     }
 

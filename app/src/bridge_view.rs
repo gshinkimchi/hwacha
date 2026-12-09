@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
     io::Cursor,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc},
 };
 
 #[derive(Default)]
 pub(crate) struct Controls {
     labels: Vec<(String, Rect)>,
     events: VecDeque<Vec<Event>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 pub(crate) struct Input(Arc<Mutex<Controls>>);
@@ -29,14 +30,18 @@ impl egui::Plugin for Input {
         "Bridge input"
     }
 
-    fn setup(&mut self, ctx: &Context) {
-        ctx.enable_accesskit();
-    }
-
     fn input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
-        if input.viewport_id == egui::ViewportId::ROOT
-            && let Some(events) = self.0.lock().unwrap().events.pop_front()
-        {
+        if input.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        // eframe can disable the tree when a platform accessibility client
+        // disconnects. The bridge still needs the next frame's controls.
+        ctx.enable_accesskit();
+        let mut controls = self.0.lock().unwrap();
+        if controls.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            controls.cancel_click();
+        }
+        if let Some(events) = controls.events.pop_front() {
             input.events.extend(events);
             ctx.request_repaint();
         }
@@ -46,11 +51,11 @@ impl egui::Plugin for Input {
         if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
         }
+        let mut controls = self.0.lock().unwrap();
+        controls.labels.clear();
         let Some(update) = &output.platform_output.accesskit_update else {
             return;
         };
-        let mut controls = self.0.lock().unwrap();
-        controls.labels.clear();
         for (id, node) in &update.nodes {
             if node.is_hidden()
                 || node.is_disabled()
@@ -98,7 +103,7 @@ impl Controls {
         json!({"labels": self.labels.iter().map(|(label, rect)| json!({"label": label, "rect": bounds(*rect)})).collect::<Vec<_>>()})
     }
 
-    pub fn click(&mut self, args: &Value) -> Result<Value, String> {
+    pub fn click(&mut self, args: &Value, cancel: Arc<AtomicBool>) -> Result<Value, String> {
         let label = crate::bridge_actions::required(args, "label")?;
         let kind = args["kind"].as_str().unwrap_or("click");
         let (button, count) = match kind {
@@ -145,11 +150,31 @@ impl Controls {
                 modifiers: Modifiers::NONE,
             }]);
         }
+        self.cancel = Some(cancel);
         Ok(json!({"clicked": label, "rect": bounds(*rect)}))
     }
 
     pub fn click_finished(&self) -> bool {
         self.events.is_empty()
+    }
+
+    pub fn cancel_click(&mut self) {
+        // If a press was delivered, release it outside the window without
+        // activating its target. The remaining presses can be dropped.
+        let release = self.events.front().and_then(|events| match events.as_slice() {
+            [Event::PointerButton { button, pressed: false, .. }] => Some(*button),
+            _ => None,
+        });
+        self.events.clear();
+        self.cancel = None;
+        if let Some(button) = release {
+            let pos = pos2(-1.0, -1.0);
+            self.events.push_back(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE },
+                Event::PointerGone,
+            ]);
+        }
     }
 
     fn closest(&self, query: &str) -> String {
@@ -244,4 +269,36 @@ fn encode_png(
         value["filename"] = json!(filename);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_label_requires_an_index() {
+        let first = Rect::from_min_max(pos2(0.0, 0.0), pos2(20.0, 20.0));
+        let second = first.translate(egui::vec2(25.0, 0.0));
+        let mut controls = Controls {
+            labels: vec![("Remove".into(), first), ("Remove".into(), second)],
+            ..Default::default()
+        };
+        let error = controls.click(&json!({"label": "Remove"}), Arc::default()).unwrap_err();
+        assert!(error.contains("matches 2 controls") && error.contains("Closest labels: Remove"));
+        assert!(controls.click_finished());
+        let click = controls.click(&json!({"label": "Remove", "index": 1}), Arc::default()).unwrap();
+        assert_eq!(click["rect"], bounds(second));
+    }
+
+    #[test]
+    fn cancelled_click_removes_followup_presses() {
+        let rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(30.0, 30.0));
+        let mut controls = Controls { labels: vec![("Run".into(), rect)], ..Default::default() };
+        controls.click(&json!({"label": "Run", "kind": "double"}), Arc::default()).unwrap();
+        controls.events.pop_front(); // first press was delivered
+        controls.cancel_click();
+        let release = controls.events.pop_front().unwrap();
+        assert!(matches!(release[1], Event::PointerButton { pressed: false, pos, .. } if !rect.contains(pos)));
+        assert!(controls.click_finished());
+    }
 }

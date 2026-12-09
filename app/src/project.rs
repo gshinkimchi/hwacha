@@ -196,6 +196,7 @@ impl Default for Settings {
 #[derive(Clone, Debug)]
 pub struct Listed { pub id: String, pub name: String, pub created: u64, pub updated: u64 }
 
+#[derive(Clone)]
 pub struct Store { root: PathBuf }
 
 impl Store {
@@ -257,12 +258,23 @@ impl Store {
 
     /// A new project named `base`, or `base 2`, `base 3`, ... if taken.
     pub fn create(&self, base: &str, model: &str) -> Result<Project, String> {
+        self.create_with(base, model, |_| {}, || false)
+    }
+
+    pub(crate) fn create_with(
+        &self, base: &str, model: &str, setup: impl FnOnce(&mut Project), cancelled: impl FnOnce() -> bool,
+    ) -> Result<Project, String> {
+        // Bridge and UI creation share the name and id allocation in the same store.
+        static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _create = CREATE.lock().map_err(|_| "Project creation was interrupted.")?;
         let names: Vec<String> = self.list().into_iter().map(|l| l.name).collect();
+        if cancelled() { return Err("Cancelled.".into()); }
         let name = (1..).map(|i| if i == 1 { base.to_string() } else { format!("{base} {i}") }).find(|n| !names.contains(n)).unwrap();
         let t = now();
         let mut id = format!("{}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
         while self.path(&id).exists() { id.push('x'); }
-        let p = Project { id, name, created: t, updated: t, model: model.into(), ..Default::default() };
+        let mut p = Project { id, name, created: t, updated: t, model: model.into(), ..Default::default() };
+        setup(&mut p);
         self.save(&p)?;
         Ok(p)
     }

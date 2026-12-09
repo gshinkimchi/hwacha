@@ -77,8 +77,9 @@ impl Workspace for Pathway {
             }
             "apply" => {
                 let text = self.apply_model(source)?;
-                self.staged = None;
-                self.proposed = Some(text.clone());
+                let diagram_is_current = self.staged.take()
+                    .is_none_or(|(_, staged)| staged == self.opened);
+                self.proposed = diagram_is_current.then(|| text.clone());
                 ctx.model_edit = Some(super::ModelEdit::Replace(text.clone()));
                 json!({"antimony": text})
             }
@@ -129,8 +130,7 @@ impl Workspace for Pathway {
             if shown != self.opened && !edited { self.open(&shown); }
         }
         let edited = self.staged.is_some() || self.pd.as_ref().unwrap().view().is_modified() && !self.settling;
-        let stale = self.staged.as_ref().map_or(!edited && text != self.opened, |(base, _)| *base != text)
-            || self.staged.is_none() && edited && text != self.opened;
+        let stale = self.staged.as_ref().map_or(text != self.opened, |(base, _)| *base != text);
         let pal = Theme::current(ui.ctx()).palette;
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
@@ -139,7 +139,7 @@ impl Workspace for Pathway {
             if apply.clicked() {
                 match self.apply_model(ctx.antimony()) {
                     Ok(new) => { ctx.propose_model("Diagram edits", new.clone()); self.proposed = Some(new); }
-                    Err(e) => ctx.error(format!("The diagram edits could not be proposed: {e}")),
+                    Err(e) => ctx.error(format!("The diagram's model does not load in the engine, so it was not proposed: {e}")),
                 }
             }
             if stale || self.staged.is_some() {

@@ -152,6 +152,14 @@ impl Calibrate {
                 if let Some(error) = self.cell_error() {
                     return Err(error);
                 }
+                let method: Option<String> = read(&args["method"])?;
+                if method.as_deref().is_some_and(|method| !hwacha_calibration::METHODS.contains(&method)) {
+                    return Err("Unknown calibration method.".into());
+                }
+                let objective: Option<String> = read(&args["objective"])?;
+                if objective.as_deref().is_some_and(|objective| !matches!(objective, "sse" | "wlsq" | "gauss_nll")) {
+                    return Err("Unknown calibration objective.".into());
+                }
                 if let Some(preset) = args["preset"].as_str() {
                     match preset {
                         "Quick" => {
@@ -174,19 +182,13 @@ impl Calibrate {
                         _ => return Err("Unknown calibration preset.".into()),
                     }
                 }
-                if let Some(method) = args["method"].as_str() {
-                    if !hwacha_calibration::METHODS.contains(&method) {
-                        return Err("Unknown calibration method.".into());
-                    }
-                    self.method = method.to_owned();
+                if let Some(method) = method {
+                    self.method = method;
                     self.polish = false;
                 }
-                if let Some(objective) = args["objective"].as_str() {
-                    if !matches!(objective, "sse" | "wlsq" | "gauss_nll") {
-                        return Err("Unknown calibration objective.".into());
-                    }
+                if let Some(objective) = objective {
                     self.estimate = objective == "gauss_nll";
-                    self.objective = Some(objective.to_owned());
+                    self.objective = Some(objective);
                 }
                 self.bridge_reports.start();
                 self.bridge_pending = Pending::Fit;
@@ -255,6 +257,8 @@ impl Calibrate {
                     );
                 }
                 self.exps[index].edit(edit)?;
+                self.params.retain(|param| param.source != "condition" || self.exps.iter()
+                    .any(|experiment| experiment.cond.iter().any(|(_, value)| *value == param.id)));
                 self.sel = index;
             }
             self.tab = Tab::Data;
