@@ -215,21 +215,21 @@ pub(crate) fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project:
                             if ui.add(Button::new("Use current view").outline()).on_hover_text("Copy the plot's present y range into Min and Max").clicked()
                                 && let Some([lo, hi]) = view { (p.y_min, p.y_max) = (lo, hi); }
                             section(ui, "Scale");
+                            // the log checkboxes, then the tick steps beside them (numbered ticks and major grid lines;
+                            // a log axis keeps its powers of 10), all on one row so none needs a scroll to find
                             ui.horizontal(|ui| {
                                 ui.add(Checkbox::new(&mut p.log_x, "Log x axis")).on_hover_text("Powers of 10 along x. Values at or below 0 are not drawn.");
                                 ui.add(Checkbox::new(&mut p.log_y, "Log y axis")).on_hover_text("Powers of 10 along y. Values at or below 0 are not drawn.");
-                            });
-                            if p.log_x || p.log_y {
-                                ui.label(RichText::new("A log axis cannot show 0 or negative values: those points are left out.").small().color(Theme::current(ui.ctx()).palette.text_muted));
-                            }
-                            // the numbered ticks and major grid lines; a log axis keeps its powers of 10
-                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
                                 let [sx, sy] = &mut p.tick_step;
                                 ui.add_enabled_ui(!p.log_x, |ui| step_field(ui, fields, "tick_step_x", "X tick step", 90.0, sx))
                                     .response.on_hover_text("Distance between numbered x ticks. Blank: chosen to fit. Too fine to fit: automatic.");
                                 ui.add_enabled_ui(!p.log_y, |ui| step_field(ui, fields, "tick_step_y", "Y tick step", 90.0, sy))
                                     .response.on_hover_text("Distance between numbered y ticks. Blank: chosen to fit. Too fine to fit: automatic.");
                             });
+                            if p.log_x || p.log_y {
+                                ui.label(RichText::new("A log axis cannot show 0 or negative values: those points are left out.").small().color(Theme::current(ui.ctx()).palette.text_muted));
+                            }
                         });
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
