@@ -231,7 +231,7 @@ pub fn series_color(i: usize, dark: bool) -> egui::Color32 {
 /// A line chart with legend (click an entry to hide it), drag to pan, scroll/pinch to zoom,
 /// double-click to reset, and a hover readout of the nearest point.
 pub fn plot(ui: &mut egui::Ui, id: &str, x_label: &str, y_label: &str, series: &[Series]) -> egui_plot::PlotResponse<()> {
-    plot_y(ui, id, x_label, y_label, series, None, Some(Grid::default()), [false, false])
+    plot_y(ui, id, x_label, y_label, series, None, Some(Grid::default()), [false, false], [0.0, 0.0])
 }
 
 /// [`plot`] with the y axis held at `y_range` (no vertical pan or zoom); `None` autoscales it again.
@@ -318,16 +318,16 @@ impl Grid {
     }
 }
 
-/// An axis's grid marks: major lines at the numbered ticks (the smallest 1, 2 or 5 x 10^n step at least
-/// `MIN_MAJOR_PX` apart and more than `label_px` apart, `label_px` being egui_plot's label spacing for the axis), and
-/// with `minor`, lines between two ticks on round values: 5 or 2 parts of a 1 step, 4 or 2 of a 2, 5 of a 5, the
-/// finest at least 8 px apart, the same on x and y.
+/// An axis's grid marks: major lines at the numbered ticks, every `step` (the user's tick step; 0 = automatic) when
+/// those are more than `label_px` apart (`label_px` being egui_plot's label spacing for the axis, so the numbers never
+/// overlap), else the smallest 1, 2 or 5 x 10^n step at least `MIN_MAJOR_PX` apart; and with `minor`, lines between
+/// two ticks on round values (see [`minor_parts`]), the same on x and y.
 /// egui_plot fades a line, and hides its number, by its `step_size` in pixels, which would make y's minor lines
 /// (squeezed between numbers 20 px apart) all but invisible. So step sizes here are what the drawing should be,
 /// not the true spacing: every major line at least `MAJOR_PX` (as strong as Plot::grid_spacing lets it be,
 /// numbered), every minor line `MINOR_PX` (faint, below both label spacings, never numbered). The tick
 /// numbers' decimals come from the true major step, kept in `major` for [`tick_text`].
-fn grid_spacer(minor: bool, label_px: f64, major: std::sync::Arc<std::sync::atomic::AtomicU64>) -> impl Fn(egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
+fn grid_spacer(minor: bool, step: f64, label_px: f64, major: std::sync::Arc<std::sync::atomic::AtomicU64>) -> impl Fn(egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
     const MAJOR_PX: f64 = 61.0;
     const MINOR_PX: f64 = 19.0;
     const MIN_MAJOR_PX: f64 = 60.0;
@@ -335,28 +335,38 @@ fn grid_spacer(minor: bool, label_px: f64, major: std::sync::Arc<std::sync::atom
         // base_step_size is Plot::grid_spacing's minimum (8 px) in plot units
         if !(input.base_step_size > 0.0) { return vec![]; }
         let px = 8.0 / input.base_step_size;
-        let min = MIN_MAJOR_PX.max(label_px);
-        // the smallest 1-2-5 step whose lines are more than `min` apart
-        let decade = 10f64.powf((min / px).log10().floor());
-        let (m, parts): (f64, &[i64]) = [(1.0, &[5i64, 2][..]), (2.0, &[4, 2]), (5.0, &[5]), (10.0, &[5, 2])].into_iter()
-            .map(|(k, parts)| (k * decade, parts)).find(|(m, _)| m * px > min).unwrap_or((10.0 * decade, &[5, 2]));
+        let m = if step > 0.0 && step.is_finite() && step * px > label_px { step } else {
+            let min = MIN_MAJOR_PX.max(label_px);
+            // the smallest 1-2-5 step whose lines are more than `min` apart
+            let decade = 10f64.powf((min / px).log10().floor());
+            [1.0, 2.0, 5.0].into_iter().map(|k| k * decade).find(|m| m * px > min).unwrap_or(10.0 * decade)
+        };
         major.store(m.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let (lo, hi) = input.bounds;
         let marks = |step: f64, every: i64, px_as: f64| ((lo / step).ceil() as i64..=(hi / step).floor() as i64)
             .filter(move |i| every == 0 || i % every != 0).map(move |i| egui_plot::GridMark { value: i as f64 * step, step_size: px_as / px });
         let mut out: Vec<_> = marks(m, 0, MAJOR_PX.max(m * px)).collect();
-        if minor && let Some(&k) = parts.iter().find(|&&k| m / k as f64 * px >= 8.0) {
+        if minor && let Some(k) = minor_parts(m, px) {
             out.extend(marks(m / k as f64, k, MINOR_PX));
         }
         out
     }
 }
 
+/// How many parts to split a major `step` into for minor lines: the first of 5, 4, 2, 3 whose part is a round number
+/// (1, 2, 2.5 or 5 x 10^n) at least 8 px wide (`px` points per unit): 1 -> 5 (0.2), 2 -> 4 (0.5), 5 -> 5, 3 -> 3.
+fn minor_parts(step: f64, px: f64) -> Option<i64> {
+    let round = |v: f64| { let r = v / 10f64.powf(v.log10().floor()); [1.0, 2.0, 2.5, 5.0, 10.0].iter().any(|c| (r - c).abs() < 1e-6) };
+    [5i64, 4, 2, 3].into_iter().find(|&k| round(step / k as f64) && step / k as f64 * px >= 8.0)
+}
+
 /// A tick number with as many decimals as the axis's true major step (see [`grid_spacer`]).
 fn tick_text(mark: egui_plot::GridMark, major: &std::sync::atomic::AtomicU64) -> String {
     let step = f64::from_bits(major.load(std::sync::atomic::Ordering::Relaxed));
-    // enough for the step's first significant digit: 0.1 and 0.2 -> 1, 0.5 -> 1, 0.05 -> 2, 2 -> 0
-    let decimals = if step > 0.0 { (-step.log10() - 1e-9).ceil().max(0.0) as usize } else { 0 };
+    // the fewest that write the step exactly: 0.1, 0.2, 0.5 -> 1, 0.25 -> 2, 2.5 -> 1, 2 -> 0
+    let decimals = if step > 0.0 && step.is_finite() {
+        (0..=12).find(|&d| { let x = step * 10f64.powi(d); (x - x.round()).abs() < 1e-6 * x.max(1.0) }).unwrap_or(12) as usize
+    } else { 0 };
     egui::emath::format_with_decimals_in_range(mark.value, decimals..=decimals)
 }
 
@@ -391,12 +401,14 @@ fn log_tick_text(mark: egui_plot::GridMark) -> String {
 /// `grid`: which grid lines and how strong; `None` hides it.
 /// `log`: draw x / y on a log10 scale. The points are drawn at log10 of their values, values at or below 0 left out;
 /// ticks and the hover readout give the real values. `y_range` stays in real values.
+/// `step`: the x and y tick step on a linear axis, 0 = automatic (see [`grid_spacer`]).
 pub fn plot_y(ui: &mut egui::Ui, id: &str, x_label: impl Into<egui::WidgetText>, y_label: impl Into<egui::WidgetText>, series: &[Series], y_range: Option<[f64; 2]>, grid: Option<Grid>,
-              log: [bool; 2]) -> egui_plot::PlotResponse<()> {
-    on_plot_bg(ui, |ui| plot_y_on(ui, id, x_label.into(), y_label.into(), series, y_range, grid, log))
+              log: [bool; 2], step: [f64; 2]) -> egui_plot::PlotResponse<()> {
+    on_plot_bg(ui, |ui| plot_y_on(ui, id, x_label.into(), y_label.into(), series, y_range, grid, log, step))
 }
+#[allow(clippy::too_many_arguments)]
 fn plot_y_on(ui: &mut egui::Ui, id: &str, x_label: egui::WidgetText, y_label: egui::WidgetText, series: &[Series], y_range: Option<[f64; 2]>, grid: Option<Grid>,
-             log: [bool; 2]) -> egui_plot::PlotResponse<()> {
+             log: [bool; 2], step: [f64; 2]) -> egui_plot::PlotResponse<()> {
     let dark = ui.visuals().dark_mode;
     // to drawing space: log10 on a log axis (NaN at or below 0, then left out); `back` the other way, for the readout
     let to = |v: f64, k: usize| if !log[k] { v } else if v > 0.0 { v.log10() } else { f64::NAN };
@@ -423,8 +435,8 @@ fn plot_y_on(ui: &mut egui::Ui, id: &str, x_label: egui::WidgetText, y_label: eg
         .grid_color(ui.visuals().text_color().gamma_multiply(0.5 * grid.map_or(1.0, |g| g.strength)))
         .grid_spacing(8.0..=61.0)
         // egui_plot's label spacing: 60 px on x (labels are wide), 20 px on y
-        .x_grid_spacer(move |i| if log[0] { log_spacer(grid.is_none_or(|g| g.minor_x), 60.0)(i) } else { grid_spacer(grid.is_none_or(|g| g.minor_x), 60.0, xm.clone())(i) })
-        .y_grid_spacer(move |i| if log[1] { log_spacer(grid.is_none_or(|g| g.minor_y), 20.0)(i) } else { grid_spacer(grid.is_none_or(|g| g.minor_y), 20.0, ym.clone())(i) })
+        .x_grid_spacer(move |i| if log[0] { log_spacer(grid.is_none_or(|g| g.minor_x), 60.0)(i) } else { grid_spacer(grid.is_none_or(|g| g.minor_x), step[0], 60.0, xm.clone())(i) })
+        .y_grid_spacer(move |i| if log[1] { log_spacer(grid.is_none_or(|g| g.minor_y), 20.0)(i) } else { grid_spacer(grid.is_none_or(|g| g.minor_y), step[1], 20.0, ym.clone())(i) })
         .x_axis_formatter(move |m, _| if log[0] { log_tick_text(m) } else { tick_text(m, &xf) })
         .y_axis_formatter(move |m, _| if log[1] { log_tick_text(m) } else { tick_text(m, &yf) })
         .x_axis_label(x_label)

@@ -122,6 +122,8 @@ pub struct Project {
     pub grid: bool, pub grid_strength: f32,
     /// Graph options, with the grid on: its vertical (x) and horizontal (y) lines, and each axis's minor lines between numbered ticks
     pub grid_x: bool, pub grid_y: bool, pub grid_minor_x: bool, pub grid_minor_y: bool,
+    /// Graph options: the x and y tick (major grid line) step on a linear axis; 0 = automatic
+    pub tick_step: [f64; 2],
     /// Graph options: gradient a time-course scan's curves run through (index into `workspaces::SCAN_GRADIENTS`)
     pub scan_colors: usize,
     /// measured data drawn over the plot, one entry per file (Graph options, Data)
@@ -141,7 +143,7 @@ impl Default for Project {
     fn default() -> Self {
         Project { id: String::new(), name: String::new(), created: 0, updated: 0, model: STARTER.into(), time_course: Default::default(),
                   scan: Default::default(), steady_state: Default::default(), stochastic: Default::default(), selection: vec![], x_axis: "time".into(), sliders: vec![], history: vec![],
-                  line_width: 2.0, colors: Default::default(), line_styles: Default::default(), y_fixed: false, y_min: 0.0, y_max: 1.0, axis_titles: Default::default(), log_x: false, log_y: false, grid: true, grid_strength: 1.0, grid_x: true, grid_y: true, grid_minor_x: true, grid_minor_y: true, scan_colors: 0, datasets: vec![], data: None, _legacy_no_slider: None, workspaces: Default::default() }
+                  line_width: 2.0, colors: Default::default(), line_styles: Default::default(), y_fixed: false, y_min: 0.0, y_max: 1.0, axis_titles: Default::default(), log_x: false, log_y: false, grid: true, grid_strength: 1.0, grid_x: true, grid_y: true, grid_minor_x: true, grid_minor_y: true, tick_step: [0.0, 0.0], scan_colors: 0, datasets: vec![], data: None, _legacy_no_slider: None, workspaces: Default::default() }
     }
 }
 impl Project {
