@@ -176,20 +176,23 @@ pub fn theme(light: bool) -> Theme {
 
 pub(crate) fn theme_for(light: bool, dark_theme: DarkTheme, light_theme: LightTheme) -> Theme {
     let rgb = egui::Color32::from_rgb;
-    let (mut theme, faint) = if light {
+    // muted: field captions and secondary labels, about 12:1 on the window and card backgrounds (elegance's own
+    // are 6-7:1, hard to read at caption size), still a step below the body text
+    let (mut theme, faint, muted) = if light {
         match light_theme {
-            LightTheme::Frost => (Theme::frost(), rgb(0x56, 0x65, 0x79)),
-            LightTheme::Paper => (Theme::paper(), rgb(0x64, 0x5e, 0x54)),
+            LightTheme::Frost => (Theme::frost(), rgb(0x56, 0x65, 0x79), rgb(0x1e, 0x29, 0x3b)),
+            LightTheme::Paper => (Theme::paper(), rgb(0x64, 0x5e, 0x54), rgb(0x2e, 0x2a, 0x24)),
         }
     } else {
         match dark_theme {
-            DarkTheme::Slate => (Theme::slate(), rgb(0x84, 0x93, 0xa8)),
-            DarkTheme::Charcoal => (Theme::charcoal(), rgb(0x89, 0x89, 0x91)),
+            DarkTheme::Slate => (Theme::slate(), rgb(0x84, 0x93, 0xa8), rgb(0xcb, 0xd5, 0xe1)),
+            DarkTheme::Charcoal => (Theme::charcoal(), rgb(0x89, 0x89, 0x91), rgb(0xd4, 0xd4, 0xd8)),
         }
     };
     // Meet WCAG AA (4.5:1) on both the window and card backgrounds.
     let p = &mut theme.palette;
     p.text_faint = faint;
+    p.text_muted = muted;
     if light {
         p.success = rgb(0x14, 0x74, 0x38);
         p.warning = rgb(0xa6, 0x4b, 0x09);
