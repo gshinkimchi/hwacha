@@ -330,7 +330,7 @@ impl Grid {
 fn grid_spacer(minor: bool, label_px: f64, major: std::sync::Arc<std::sync::atomic::AtomicU64>) -> impl Fn(egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
     const MAJOR_PX: f64 = 61.0;
     const MINOR_PX: f64 = 19.0;
-    const MIN_MAJOR_PX: f64 = 40.0;
+    const MIN_MAJOR_PX: f64 = 60.0;
     move |input: egui_plot::GridInput| {
         // base_step_size is Plot::grid_spacing's minimum (8 px) in plot units
         if !(input.base_step_size > 0.0) { return vec![]; }
