@@ -318,9 +318,10 @@ impl Grid {
     }
 }
 
-/// An axis's grid marks: major lines at the numbered ticks (the smallest power of 10 more than `label_px` apart,
-/// `label_px` being egui_plot's label spacing for the axis, so the same numbers as egui_plot's own grid), and with
-/// `minor`, 5 lines between two ticks (2 when 5 would be closer than 8 px), the same on x and y.
+/// An axis's grid marks: major lines at the numbered ticks (the smallest 1, 2 or 5 x 10^n step at least
+/// `MIN_MAJOR_PX` apart and more than `label_px` apart, `label_px` being egui_plot's label spacing for the axis), and
+/// with `minor`, lines between two ticks on round values: 5 or 2 parts of a 1 step, 4 or 2 of a 2, 5 of a 5, the
+/// finest at least 8 px apart, the same on x and y.
 /// egui_plot fades a line, and hides its number, by its `step_size` in pixels, which would make y's minor lines
 /// (squeezed between numbers 20 px apart) all but invisible. So step sizes here are what the drawing should be,
 /// not the true spacing: every major line at least `MAJOR_PX` (as strong as Plot::grid_spacing lets it be,
@@ -329,18 +330,22 @@ impl Grid {
 fn grid_spacer(minor: bool, label_px: f64, major: std::sync::Arc<std::sync::atomic::AtomicU64>) -> impl Fn(egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
     const MAJOR_PX: f64 = 61.0;
     const MINOR_PX: f64 = 19.0;
+    const MIN_MAJOR_PX: f64 = 60.0;
     move |input: egui_plot::GridInput| {
         // base_step_size is Plot::grid_spacing's minimum (8 px) in plot units
         if !(input.base_step_size > 0.0) { return vec![]; }
         let px = 8.0 / input.base_step_size;
-        let mut m = 10f64.powf((label_px / px).log10().ceil());
-        if m * px <= label_px { m *= 10.0; }
+        let min = MIN_MAJOR_PX.max(label_px);
+        // the smallest 1-2-5 step whose lines are more than `min` apart
+        let decade = 10f64.powf((min / px).log10().floor());
+        let (m, parts): (f64, &[i64]) = [(1.0, &[5i64, 2][..]), (2.0, &[4, 2]), (5.0, &[5]), (10.0, &[5, 2])].into_iter()
+            .map(|(k, parts)| (k * decade, parts)).find(|(m, _)| m * px > min).unwrap_or((10.0 * decade, &[5, 2]));
         major.store(m.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let (lo, hi) = input.bounds;
         let marks = |step: f64, every: i64, px_as: f64| ((lo / step).ceil() as i64..=(hi / step).floor() as i64)
             .filter(move |i| every == 0 || i % every != 0).map(move |i| egui_plot::GridMark { value: i as f64 * step, step_size: px_as / px });
         let mut out: Vec<_> = marks(m, 0, MAJOR_PX.max(m * px)).collect();
-        if minor && let Some(k) = [5i64, 2].into_iter().find(|&k| m / k as f64 * px >= 8.0) {
+        if minor && let Some(&k) = parts.iter().find(|&&k| m / k as f64 * px >= 8.0) {
             out.extend(marks(m / k as f64, k, MINOR_PX));
         }
         out
@@ -350,7 +355,8 @@ fn grid_spacer(minor: bool, label_px: f64, major: std::sync::Arc<std::sync::atom
 /// A tick number with as many decimals as the axis's true major step (see [`grid_spacer`]).
 fn tick_text(mark: egui_plot::GridMark, major: &std::sync::atomic::AtomicU64) -> String {
     let step = f64::from_bits(major.load(std::sync::atomic::Ordering::Relaxed));
-    let decimals = if step > 0.0 { (-step.log10().round()).max(0.0) as usize } else { 0 };
+    // enough for the step's first significant digit: 0.1 and 0.2 -> 1, 0.5 -> 1, 0.05 -> 2, 2 -> 0
+    let decimals = if step > 0.0 { (-step.log10() - 1e-9).ceil().max(0.0) as usize } else { 0 };
     egui::emath::format_with_decimals_in_range(mark.value, decimals..=decimals)
 }
 
