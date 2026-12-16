@@ -265,6 +265,48 @@ fn mcp_covers_the_app() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn mcp_bifurcation_png() {
+    let (mut m, root) = start_with("bifurcation-png", &["--safe"]);
+    m.ok(1, "load_model", json!({"antimony": CUBIC}));
+    let mut args = json!({"kind": "bifurcation", "parameter": "k", "min": -1, "max": 1});
+    let reply = m.rpc(2, "tools/call", json!({"name": "export_png", "arguments": args}));
+    let r = &reply["result"];
+    assert_eq!(r["isError"], false, "{r}");
+    let content = r["content"].as_array().unwrap();
+    let img = content.iter().find(|c| c["type"] == "image").expect("image block");
+    assert_eq!(img["mimeType"], "image/png");
+    assert!(img["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    let summary: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["parameter"], "k");
+    assert_eq!(summary["y"], "x");
+    let special = summary["special"].as_array().unwrap();
+    assert_eq!(special.len(), 2, "{special:?}");
+    for s in special {
+        assert_eq!(s["label"], "LP");
+        assert_eq!(s["kind"], "fold");
+        let k = s["p"].as_f64().unwrap();
+        assert!((k.abs() - 2.0 / (3.0 * 3f64.sqrt())).abs() < 1e-8, "{k}");
+        assert!(s["y"].is_number() && s["stable"].is_boolean(), "{s}");
+    }
+    assert!(special[0]["p"].as_f64().unwrap() * special[1]["p"].as_f64().unwrap() < 0.0);
+    let branches = summary["branches"].as_array().unwrap();
+    assert!(!branches.is_empty() && branches.iter().all(|b| b["stop"].is_string() && b.get("points").is_none()), "{summary}");
+    assert!(summary.get("written").is_none());
+
+    args["path"] = json!("figures/bifurcation.png");
+    args["y"] = json!("x");
+    args["title"] = json!("Cubic bifurcation");
+    let written = m.ok(3, "export_png", args);
+    let path = root.canonicalize().unwrap().join("figures/bifurcation.png");
+    assert_eq!(written["written"], path.to_str().unwrap());
+    assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    drop(m.stdin);
+    assert!(m.child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// --safe (the in-app assistant): the tool list is exactly what the assistant auto-allows; files are only ever new.
 #[cfg(feature = "assistant")]
 #[test]

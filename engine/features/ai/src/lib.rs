@@ -62,7 +62,8 @@ Hwacha's own tools are the `hwacha` MCP server, rooted at this directory: load t
 (again after model.ant changes), then simulate, steady_state, mca, parameter_scan, bifurcation_run, validate, fit or export; \
 use them instead of guessing numbers. They never change the user's model (edits are proposals) and never overwrite a file. \
 Figures: make every diagram or plot a PNG with export_png (kind plot for curves and scans, with x and series for data you \
-computed; kind pathway for the reaction network) at a new path `figures/<short-name>.png`, then show it in your reply as \
+computed; kind pathway for the reaction network; kind bifurcation for any bifurcation diagram, instead of redrawing \
+bifurcation_run results with kind plot) at a new path `figures/<short-name>.png`, then show it in your reply as \
 ![caption](<the absolute path it returns>). ";
 
 /// Hwacha MCP tools the CLI agents may call without asking: they compute, read under the root, return proposals,

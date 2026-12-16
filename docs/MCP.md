@@ -83,6 +83,8 @@ The headless tools below use the server’s own session. Feature tools come from
 | `export_antimony`, `export_sbml`, `export_sedml`, `export_omex`, `export_python`, `export_csv`, `export_metadata_parse` | The export handlers by name; they return the text (OMEX as base64) instead of writing a file. `export_csv` turns `columnNames` and `rows` into CSV. | Export |
 | `model_info`, `core_ping` | Ids in the loaded model; liveness check. | |
 
+Use `export_png` with `kind: "bifurcation"` to run continuation and draw the Bifurcation diagram with solid stable branches, dashed unstable branches and labelled special points. It accepts `parameter`, `min`, `max`, `direction`, `maxPoints`, `switch` and `maxStep` as in `bifurcation_run`, plus an optional `title` and `y` (defaults to the first state variable). The text reply includes `parameter`, `y`, the `special` points with their label, kind, coordinates and `stable` flag, and the branch IDs and stop reasons.
+
 The calibration problem format and every handler payload are the ones in `docs/CONTRACTS.md`.
 
 ## App bridge

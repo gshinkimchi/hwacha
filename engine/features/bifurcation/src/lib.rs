@@ -85,7 +85,7 @@ fn special(m: &Model, b: &BifurcationInfo) -> Value {
     let nf = |k: &str| b.normal_form.get(k).map_or(Value::Null, Value::from);
     let degenerate = b.classification == Classification::Degenerate;
     let mut v = json!({"id": b.id, "branch": b.branch_id, "kind": kind(b.kind), "label": b.kind.abbreviation(),
-        "p": b.point.lambda[0], "u": m.full(&b.point.u, b.point.lambda[0]), "eig": eig(&b.point),
+        "p": b.point.lambda[0], "u": m.full(&b.point.u, b.point.lambda[0]), "eig": eig(&b.point), "stable": b.point.unstable_dim == 0,
         "classification": b.classification.as_str(), "detail": b.detail});
     match b.kind {
         BifurcationKind::Hopf => { v["omega"] = nf("omega"); v["l1"] = nf("l1"); v["l1MatCont"] = nf("l1MatCont"); }

@@ -189,13 +189,27 @@ impl Server {
         Ok(q.display().to_string())
     }
 
-    /// A PNG figure in a new file: the pathway diagram, or a line plot of given series or of a time course.
+    /// A PNG figure in the reply, and optionally in a new file.
     fn png(&self, a: &Value, ctx: &Ctx) -> Result<Value, Error> {
         let path = match a["path"].as_str() {
             Some(p) if !p.to_lowercase().ends_with(".png") => return Err(Error::value("path must end in .png.")),
             p => p,
         };
-        let bytes = if a["kind"] == "interaction" {
+        let mut out = json!({});
+        let bytes = if a["kind"] == "bifurcation" {
+            let run = self.reg.call("bifurcation.run", ctx, a)?;
+            let species = run["species"].as_array().filter(|s| !s.is_empty()).ok_or_else(|| Error::runtime("The run returned no state variables."))?;
+            let y = a["y"].as_str().unwrap_or_else(|| species[0].as_str().unwrap_or_default());
+            let yi = species.iter().position(|s| s == y).ok_or_else(|| Error::value(format!("The run has no state variable '{y}'.")))?;
+            let parameter = run["parameter"].as_str().unwrap_or_default();
+            let branches = run["branches"].as_array().map_or(&[][..], Vec::as_slice);
+            let special = run["special"].as_array().map_or(&[][..], Vec::as_slice);
+            out = json!({"parameter": parameter, "y": y,
+                "special": special.iter().map(|s| json!({"label": s["label"], "kind": s["kind"], "p": s["p"], "y": s["u"][yi], "stable": s["stable"]})).collect::<Vec<_>>(),
+                "branches": branches.iter().map(|b| json!({"id": b["id"], "stop": b["stop"]})).collect::<Vec<_>>()});
+            let svg = bifurcation_svg(a["title"].as_str().unwrap_or(""), parameter, y, yi, branches, special);
+            pd_export::svg_to_pixmap(&svg).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
+        } else if a["kind"] == "interaction" {
             pd_export::svg_to_pixmap(&interaction_svg(&self.interaction(a)?)).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         } else if a["kind"] == "pathway" {
             let mut m = pd_core::antimony::import(&self.source()?, &pd_core::antimony::ImportOptions { seed: 1 })
@@ -223,7 +237,7 @@ impl Server {
             pd_export::svg_to_pixmap(&svg).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         }.map_err(|e| Error::runtime(e.to_string()))?;
         // the image goes back in the reply (one render, no file to read back); a file only when path is given
-        let mut out = json!({"_png": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)});
+        out["_png"] = json!(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes));
         if let Some(path) = path { out["written"] = json!(self.put(path, bytes, true)?); }
         Ok(out)
     }
@@ -413,43 +427,113 @@ fn update_parameters(src: &str, params: &[(String, f64)]) -> (String, Vec<String
     (text, appended)
 }
 
-/// A line chart as SVG, text as glyph outlines (resvg here draws no fonts).
-fn plot_svg(title: &str, xl: &str, yl: &str, x: &[f64], series: &[(String, Vec<f64>)]) -> String {
-    const COLORS: [&str; 10] = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"];
+/// Text as glyph outlines (resvg here draws no fonts).
+fn plot_text(s: &str, size: f64, x: f64, y: f64, anchor: f64) -> String {
+    format!(r##"<path fill="#222" d="{}"/>"##, pd_core::text::text_path(s, size, x - anchor * pd_core::text::text_width(s, size), y))
+}
+
+fn plot_range(v: impl Iterator<Item = f64>, pad: f64) -> (f64, f64) {
+    let (lo, hi) = v.filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    let (lo, hi) = if !lo.is_finite() { (0.0, 1.0) } else if hi - lo < 1e-9 * hi.abs().max(lo.abs()).max(1.0) { (lo - 0.5, hi + 0.5) } else { (lo, hi) };
+    (lo - pad * (hi - lo), hi + pad * (hi - lo))
+}
+
+/// Opening SVG with axes, coordinate transforms and the first legend entry's origin.
+fn plot_frame(title: &str, xl: &str, yl: &str, (x0, x1): (f64, f64), (y0, y1): (f64, f64))
+    -> (String, impl Fn(f64) -> f64, impl Fn(f64) -> f64, (f64, f64)) {
     let (w, h, l, r, t, b) = (960.0, 600.0, 90.0, 190.0, 50.0, 70.0);
-    let range = |v: &mut dyn Iterator<Item = f64>| {
-        let (lo, hi) = v.filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
-        if !lo.is_finite() { (0.0, 1.0) } else if hi - lo < 1e-12 * hi.abs().max(1.0) { (lo - 0.5, hi + 0.5) } else { (lo, hi) }
-    };
-    let (x0, x1) = range(&mut x.iter().copied());
-    let (y0, y1) = range(&mut series.iter().flat_map(|(_, v)| v.iter().copied()));
-    let (y0, y1) = (y0 - 0.04 * (y1 - y0), y1 + 0.04 * (y1 - y0));
-    let px = |v: f64| l + (v - x0) / (x1 - x0) * (w - l - r);
-    let py = |v: f64| h - b - (v - y0) / (y1 - y0) * (h - t - b);
+    let px = move |v: f64| l + (v - x0) / (x1 - x0) * (w - l - r);
+    let py = move |v: f64| h - b - (v - y0) / (y1 - y0) * (h - t - b);
     let num = |v: f64| { let s = format!("{v:.4}"); s.trim_end_matches('0').trim_end_matches('.').to_string() };
-    let text = |s: &str, size: f64, x: f64, y: f64, anchor: f64| -> String {
-        format!(r##"<path fill="#222" d="{}"/>"##, pd_core::text::text_path(s, size, x - anchor * pd_core::text::text_width(s, size), y))
-    };
     let mut o = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" fill="#fff"/>"##);
     o += &format!(r##"<rect x="{l}" y="{t}" width="{}" height="{}" fill="none" stroke="#444"/>"##, w - l - r, h - t - b);
     for i in 0..=5 {
         let f = i as f64 / 5.0;
         let (xv, yv) = (x0 + f * (x1 - x0), y0 + f * (y1 - y0));
         o += &format!(r##"<path stroke="#ddd" d="M{0} {t}V{1}M{l} {2}H{3}"/>"##, px(xv), h - b, py(yv), w - r);
-        o += &text(&num(xv), 13.0, px(xv), h - b + 20.0, 0.5);
-        o += &text(&num(yv), 13.0, l - 8.0, py(yv) + 4.0, 1.0);
+        o += &plot_text(&num(xv), 13.0, px(xv), h - b + 20.0, 0.5);
+        o += &plot_text(&num(yv), 13.0, l - 8.0, py(yv) + 4.0, 1.0);
     }
-    o += &text(title, 18.0, (l + w - r) / 2.0, t - 18.0, 0.5);
-    o += &text(xl, 15.0, (l + w - r) / 2.0, h - 22.0, 0.5);
-    o += &format!(r##"<g transform="rotate(-90 22 {0})">{1}</g>"##, (t + h - b) / 2.0, text(yl, 15.0, 22.0, (t + h - b) / 2.0, 0.5));
+    o += &plot_text(title, 18.0, (l + w - r) / 2.0, t - 18.0, 0.5);
+    o += &plot_text(xl, 15.0, (l + w - r) / 2.0, h - 22.0, 0.5);
+    o += &format!(r##"<g transform="rotate(-90 22 {0})">{1}</g>"##, (t + h - b) / 2.0, plot_text(yl, 15.0, 22.0, (t + h - b) / 2.0, 0.5));
+    (o, px, py, (w - r + 14.0, t + 10.0))
+}
+
+fn plot_svg(title: &str, xl: &str, yl: &str, x: &[f64], series: &[(String, Vec<f64>)]) -> String {
+    const COLORS: [&str; 10] = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"];
+    let (mut o, px, py, (lx, ly)) = plot_frame(title, xl, yl, plot_range(x.iter().copied(), 0.0),
+        plot_range(series.iter().flat_map(|(_, v)| v.iter().copied()), 0.04));
     for (i, (name, ys)) in series.iter().enumerate() {
         let c = COLORS[i % COLORS.len()];
         let d: String = x.iter().zip(ys).filter(|(a, b)| a.is_finite() && b.is_finite())
             .enumerate().map(|(j, (a, b))| format!("{}{:.2} {:.2}", if j == 0 { 'M' } else { 'L' }, px(*a), py(*b))).collect();
         o += &format!(r##"<path fill="none" stroke="{c}" stroke-width="2" d="{d}"/>"##);
-        let ly = t + 10.0 + 22.0 * i as f64;
-        o += &format!(r##"<path stroke="{c}" stroke-width="3" d="M{0} {ly}h24"/>"##, w - r + 14.0);
-        o += &text(name, 14.0, w - r + 44.0, ly + 5.0, 0.0);
+        let y = ly + 22.0 * i as f64;
+        o += &format!(r##"<path stroke="{c}" stroke-width="3" d="M{lx} {y}h24"/>"##);
+        o += &plot_text(name, 14.0, lx + 30.0, y + 5.0, 0.0);
+    }
+    o + "</svg>"
+}
+
+fn bifurcation_marker(label: &str, x: f64, y: f64) -> String {
+    let r = 4.5;
+    let shape = match label {
+        "LP" => format!(r#"<rect x="{}" y="{}" width="6.4" height="6.4"/>"#, x - 3.2, y - 3.2),
+        "BP" => format!(r#"<path d="M{x} {}l{r} {r}l-{r} {r}l-{r} -{r}Z"/>"#, y - r),
+        "H" => format!(r#"<circle cx="{x}" cy="{y}" r="{r}"/>"#),
+        _ => format!(r#"<path transform="rotate(45 {x} {y})" d="M{} {}h2v3.5h3.5v2h-3.5v3.5h-2v-3.5h-3.5v-2h3.5Z"/>"#, x - 1.0, y - r),
+    };
+    format!(r##"<g fill="#222">{shape}</g>"##)
+}
+
+fn bifurcation_svg(title: &str, xl: &str, yl: &str, yi: usize, branches: &[Value], special: &[Value]) -> String {
+    const COLOR: &str = "#0072b2";
+    let at = |p: &Value| Some((p["p"].as_f64()?, p["u"][yi].as_f64()?));
+    let coords = branches.iter().flat_map(|b| b["points"].as_array().into_iter().flatten()).chain(special).filter_map(at);
+    let (mut o, px, py, (lx, mut ly)) = plot_frame(title, xl, yl,
+        plot_range(coords.clone().map(|(p, _)| p), 0.04), plot_range(coords.map(|(_, y)| y), 0.04));
+    let line = |d: &str, stable: bool| {
+        let stroke = if stable { r#"stroke-width="2""# } else { r#"stroke-width="1.6" stroke-dasharray="7 7""# };
+        format!(r#"<path fill="none" stroke="{COLOR}" {stroke} d="{d}"/>"#)
+    };
+    for b in branches {
+        let pts = b["points"].as_array().map_or(&[][..], Vec::as_slice);
+        for pts in pts.split(|p| at(p).is_none()) {
+            if let [p] = pts {
+                let (x, y) = at(p).unwrap();
+                o += &format!(r#"<circle cx="{}" cy="{}" r="2" fill="{COLOR}"/>"#, px(x), py(y));
+            }
+            let mut i = 0;
+            while i + 1 < pts.len() {
+                let stable = pts[i]["stable"] == true;
+                let mut j = i + 1;
+                while j + 1 < pts.len() && (pts[j]["stable"] == true) == stable { j += 1; }
+                let d: String = pts[i..=j].iter().filter_map(at).enumerate()
+                    .map(|(k, (x, y))| format!("{}{:.2} {:.2}", if k == 0 { 'M' } else { 'L' }, px(x), py(y))).collect();
+                o += &line(&d, stable);
+                i = j;
+            }
+        }
+    }
+    for (stable, label) in [(true, "stable (solid)"), (false, "unstable (dashed)")] {
+        o += &line(&format!("M{lx} {ly}h24"), stable);
+        o += &plot_text(label, 14.0, lx + 30.0, ly + 5.0, 0.0);
+        ly += 22.0;
+    }
+    let mut labels = std::collections::HashSet::new();
+    for (i, s) in special.iter().enumerate() {
+        let label = s["label"].as_str().unwrap_or("?");
+        if let Some((x, y)) = at(s) {
+            let (x, y) = (px(x), py(y));
+            o += &bifurcation_marker(label, x, y);
+            o += &plot_text(&format!("{label}{}", i + 1), 11.5, x + 9.0, y - 7.0, 0.0);
+        }
+        if labels.insert(label) {
+            o += &bifurcation_marker(label, lx + 12.0, ly);
+            o += &plot_text(label, 14.0, lx + 30.0, ly + 5.0, 0.0);
+            ly += 22.0;
+        }
     }
     o + "</svg>"
 }
@@ -700,16 +784,23 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         add("get_fit_results", "Results of a fit run in this MCP session.",
             obj(json!({"fit_id": {"type": "integer", "description": "Default: latest."}}), &[]), Box::new(|s, a, _| s.fit(&a["fit_id"])));
     }
+    let bifurcation_props = json!({"parameter": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"},
+        "direction": {"enum": ["both", "+", "-"], "default": "both"}, "maxPoints": {"type": "integer", "default": 1000},
+        "switch": {"type": "boolean", "default": false}, "maxStep": {"type": "number", "default": 0.1}});
+    let mut png_props = json!({"kind": {"enum": ["plot", "pathway", "interaction", "bifurcation"], "default": "plot"}, "path": path_s,
+        "title": {"type": "string"}, "xLabel": {"type": "string"}, "yLabel": {"type": "string"}, "x": {"type": "array", "items": {"type": "number"}},
+        "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}},
+        "start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer"}, "selections": sel.clone(), "values": values_s.clone(),
+        "point": point_s, "orbit": orbit_s, "y": {"type": "string", "description": "Bifurcation y-axis state variable. Default: the first state variable."}});
+    png_props.as_object_mut().unwrap().extend(bifurcation_props.as_object().unwrap().clone());
     add("export_png", "Draw a figure as PNG and return it as an image in the reply. With path, also write it to a NEW file under \
         the root (refuses an existing file). kind plot (default): a line \
         chart of series you give (x: numbers, series: {name: numbers}, xLabel, yLabel, title), or without series a time course of the \
         loaded model (start, end, points, selections, values as in simulate). kind pathway: the loaded model's reaction network diagram. \
         kind interaction: the signed interaction map (values, point and orbit as in interaction_graph). \
-        Returns the image, and written (the absolute path) when path is given.", obj(json!({"kind": {"enum": ["plot", "pathway", "interaction"], "default": "plot"}, "path": path_s,
-        "title": {"type": "string"}, "xLabel": {"type": "string"}, "yLabel": {"type": "string"}, "x": {"type": "array", "items": {"type": "number"}},
-        "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}},
-        "start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer"}, "selections": sel.clone(), "values": values_s.clone(),
-        "point": point_s, "orbit": orbit_s}), &[]),
+        kind bifurcation: the continuation diagram with stable and unstable branches and labelled special points. Takes the \
+        bifurcation_run arguments plus y and title, and reports the special points and branch stop reasons. \
+        Returns the image, and written (the absolute path) when path is given.", obj(png_props, &[]),
         Box::new(|s, a, c| s.png(a, c)));
     add("propose_parameter_update", "Propose new Antimony with updated parameter values; returns the text and a diff. Never changes the \
         loaded model; writes a file under the root only with write:true.", obj(json!({
@@ -737,9 +828,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         ("pathway.searchAnnotation", obj(json!({"query": {"type": "string"}, "db": {"enum": ["chebi", "uniprot", "go"]}}), &["query"])),
         ("model.info", obj(json!({}), &[])),
         ("bifurcation.setup", obj(json!({}), &[])),
-        ("bifurcation.run", obj(json!({"parameter": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"},
-            "direction": {"enum": ["both", "+", "-"], "default": "both"}, "maxPoints": {"type": "integer", "default": 1000},
-            "switch": {"type": "boolean", "default": false}, "maxStep": {"type": "number", "default": 0.1}}), &[])),
+        ("bifurcation.run", obj(bifurcation_props, &[])),
     ]);
     let descs: HashMap<&str, &str> = HashMap::from([
         ("calib.fit", "Fit model parameters to data (any method in the calibration contract). Long; reports progress."),
