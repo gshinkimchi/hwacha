@@ -47,6 +47,34 @@ fn num_field(ui: &mut egui::Ui, fields: &mut HashMap<String, NumField>, key: &st
     changed
 }
 
+/// A tick step box: blank (shown as the hint "Automatic") is 0, else a number above 0; a bad value is refused as in
+/// [`num_field`]. Returns true when `value` changed.
+fn step_field(ui: &mut egui::Ui, fields: &mut HashMap<String, NumField>, key: &str, label: &str, width: f32, value: &mut f64) -> bool {
+    let f = fields.entry(key.to_string()).or_default();
+    let shown = |v: f64| if v > 0.0 { num(v) } else { String::new() };
+    let mut changed = false;
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        let id = egui::Id::unique(("num", key));
+        let focused = ui.memory(|m| m.has_focus(id.with("elegance_text_input")) || m.has_focus(id));
+        if !focused && f.synced != Some(*value) { f.text = shown(*value); f.synced = Some(*value); }
+        let r = ui.add(TextInput::new(&mut f.text).label(label).hint("Automatic").desired_width(width).id_salt(id));
+        if r.lost_focus() {
+            let t = f.text.trim();
+            let parsed = if t.is_empty() { Ok(0.0) } else {
+                t.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("A number above 0, or blank for automatic; kept {}", if *value > 0.0 { num(*value) } else { "automatic".into() }))
+            };
+            match parsed {
+                Ok(v) => { f.msg = None; if v != *value { *value = v; changed = true; } f.synced = Some(*value); f.text = shown(v); }
+                Err(e) => f.msg = Some(e),
+            }
+        }
+        if let Some(m) = &f.msg { ui.label(RichText::new(m).small().color(Theme::current(ui.ctx()).palette.danger)); }
+    });
+    changed
+}
+
 /// A numeric table (Text View, data table) with headers tinted per column, scrolling within `max`.
 /// Text is `size` pt and cells scale with it (13 pt: 104 px wide). Rows where `sel` is true are highlighted; returns the clicked row.
 fn table(ui: &mut egui::Ui, id: &str, t: &sim::Table, tint: &[Option<egui::Color32>], max: egui::Vec2, size: f32, sel: impl Fn(usize) -> bool) -> Option<usize> {
@@ -187,9 +215,17 @@ pub(crate) fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project:
                             if ui.add(Button::new("Use current view").outline()).on_hover_text("Copy the plot's present y range into Min and Max").clicked()
                                 && let Some([lo, hi]) = view { (p.y_min, p.y_max) = (lo, hi); }
                             section(ui, "Scale");
+                            // the log checkboxes, then the tick steps beside them (numbered ticks and major grid lines;
+                            // a log axis keeps its powers of 10), all on one row so none needs a scroll to find
                             ui.horizontal(|ui| {
                                 ui.add(Checkbox::new(&mut p.log_x, "Log x axis")).on_hover_text("Powers of 10 along x. Values at or below 0 are not drawn.");
                                 ui.add(Checkbox::new(&mut p.log_y, "Log y axis")).on_hover_text("Powers of 10 along y. Values at or below 0 are not drawn.");
+                                ui.add_space(12.0);
+                                let [sx, sy] = &mut p.tick_step;
+                                ui.add_enabled_ui(!p.log_x, |ui| step_field(ui, fields, "tick_step_x", "X tick step", 90.0, sx))
+                                    .response.on_hover_text("Distance between numbered x ticks. Blank: chosen to fit. Too fine to fit: automatic.");
+                                ui.add_enabled_ui(!p.log_y, |ui| step_field(ui, fields, "tick_step_y", "Y tick step", 90.0, sy))
+                                    .response.on_hover_text("Distance between numbered y ticks. Blank: chosen to fit. Too fine to fit: automatic.");
                             });
                             if p.log_x || p.log_y {
                                 ui.label(RichText::new("A log axis cannot show 0 or negative values: those points are left out.").small().color(Theme::current(ui.ctx()).palette.text_muted));
@@ -350,7 +386,8 @@ pub(crate) fn plot_styled(ui: &mut egui::Ui, id: &str, x: &str, y: &str, series:
         let text = title.text.trim();
         RichText::new(if text.is_empty() { fallback } else { text }).size(title.size.clamp(8.0, 32.0))
     };
-    let r = workspaces::plot_y(ui, id, title(0, x), title(1, y), series, fixed, grid, log);
+    let step = p.map_or([0.0, 0.0], |p| p.tick_step);
+    let r = workspaces::plot_y(ui, id, title(0, x), title(1, y), series, fixed, grid, log, step);
     // the y range shown, in real values (a log axis is drawn in log10 units)
     let b = r.transform.bounds();
     let real = |v: f64| if log[1] { 10f64.powf(v) } else { v };

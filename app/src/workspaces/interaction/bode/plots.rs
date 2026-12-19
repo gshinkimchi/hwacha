@@ -257,7 +257,7 @@ impl FigurePlot<'_> {
             let (ticks, formatter) = {
                 let major = Arc::new(AtomicU64::new(0));
                 (
-                    grid_spacer(grid.is_none_or(|g| g.minor_y), 20.0, major.clone()),
+                    grid_spacer(grid.is_none_or(|g| g.minor_y), 0.0, 20.0, major.clone()),
                     major,
                 )
             };
