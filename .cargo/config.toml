@@ -1,0 +1,4 @@
+# Tests only (the app draws with glow, not wgpu): the backends egui_kittest may open to render snapshots. Every backend but
+# gl, because opening gl next to vulkan crashes some Windows graphics drivers (gfx-rs/wgpu#9760). A value you set yourself wins.
+[env]
+WGPU_BACKEND = "metal,dx12,vulkan"

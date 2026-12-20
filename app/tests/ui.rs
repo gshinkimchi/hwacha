@@ -1,5 +1,8 @@
 //! Headless UI tests: the real window, the real engine, rendered with wgpu.
 //! Snapshots: `UPDATE_SNAPSHOTS=true cargo test --test ui` rewrites tests/snapshots/*.png.
+//! Snapshots can be checked and rewritten on macOS and Windows: Windows renders them on the CPU (WARP, through DirectX 12),
+//! within the tolerance below. If the test process crashes there (STATUS_ACCESS_VIOLATION), set `WGPU_BACKEND=dx12` so
+//! that no vulkan or gl driver is loaded, and for a crash that comes and goes add `-- --test-threads=1` (emilk/egui#8772).
 use egui_kittest::{Harness, SnapshotOptions, kittest::Queryable};
 use hwacha::project::{DarkTheme, LightTheme};
 use hwacha::{HwachaApp, ModelStatus, Tab, Task};
