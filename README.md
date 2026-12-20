@@ -139,4 +139,8 @@ Packages: `scripts/package-mac.sh [VERSION]` builds `build/Hwacha.app` and a `.d
 - [egui](https://github.com/emilk/egui) and egui-elegance for the interface.
 - The assistant's agent definition and skills are adapted from the SB Modeling Agent.
 
-The repository has no licence file yet. The vendored PathwayDesigner code in `vendor/pathway-designer` is MIT licensed.
+Hwacha is released under the [MIT License](LICENSE.md). Third-party material in this repository keeps its own terms and is not covered by that licence:
+
+- `vendor/pathway-designer`: MIT, copyright Herbert Sauro. See its [LICENSE](vendor/pathway-designer/LICENSE).
+- `app/assets/annotate`: BiGG Models, ChEBI and BioModels data. The BiGG Models licence limits legacy content to educational, research and non-profit use. See [DATA-SOURCES.md](app/assets/annotate/DATA-SOURCES.md).
+- `engine/features/ai/assistant/skills`: includes text from Herbert M. Sauro's *Systems Biology* books, copyright Herbert M. Sauro, all rights reserved.
