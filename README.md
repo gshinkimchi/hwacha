@@ -4,74 +4,109 @@
 
 [![Hwacha tutorial: a silent walk through every feature](docs/media/hwacha-tutorial-poster.png)](docs/media/hwacha-tutorial.mp4)
 
-A silent video of about 3.2 minutes, with captions: projects, the toolbar and examples, the editor, the time course and plot, Y Axis choices, plot style, Reset, sliders, PDF and PNG export, steady state, parameter scan, history, Text View with its Python script, 3D, the Stochastic tab, Bifurcation, Calibrate, Validate, Pathway, export, BioModels, themes and the assistant. Click the picture to watch it, or open [`hwacha-tutorial.mp4`](docs/media/hwacha-tutorial.mp4).
+The video has captions and no sound. Its length is approximately 3.2 minutes. To see the video, click the picture or open [`hwacha-tutorial.mp4`](docs/media/hwacha-tutorial.mp4). The video shows these items:
 
-The app draws every frame itself, headless, in a test that drives the real window with a moving pointer. The assistant scene talks to a fake endpoint on your own computer, so nothing goes over the network. To make the video again:
+- Projects, the toolbar, the examples and the editor
+- The time course and its plot, the Y Axis selections, the plot style, Reset and the sliders
+- PDF and PNG export
+- Steady state, parameter scan and history
+- Text View with its Python script, and the 3D view
+- The Stochastic tab, Bifurcation, Calibrate, Validate and Pathway
+- Model export, BioModels, the themes and the assistant
+
+A test makes the video. The test operates the real app window with a pointer that moves, and the app draws each frame headless. The assistant scene uses a fake endpoint on your computer. Thus, no data goes through the network.
+
+To make the video again, use these commands:
 
 ```sh
 brew install ffmpeg   # once; it only encodes the frames and is not part of the app
 cargo test --release --manifest-path app/Cargo.toml --test tutorial -- --ignored --nocapture
 ```
 
-The test writes `docs/media/hwacha-tutorial.mp4` and its poster image. Without ffmpeg it keeps the frames and prints the ffmpeg command to run.
+The test writes `docs/media/hwacha-tutorial.mp4` and its poster image. If ffmpeg is not installed, the test keeps the frames and prints the applicable ffmpeg command.
 
-Hwacha is a desktop app for building and testing mathematical models of biological systems, such as chemical reactions, gene circuits and metabolic pathways. You write a model, simulate it, fit it to lab data and check it.
+Hwacha is a desktop app for mathematical models of biological systems. Examples of these systems are chemical reactions, gene circuits and metabolic pathways. You write a model and simulate it. Then you fit the model to lab data and do checks on it.
 
-Hwacha is one program written in Rust. The simulation engine, [RoadRunner Nitro](https://github.com/gshinkimchi/libroadrunner_nitro), runs inside it. There is no server, no web page and no Python. Hwacha follows the layout of [Iridium](https://github.com/sys-bio/IridiumSimulator) from the Sauro Lab at the University of Washington: control panel on the left, model in the middle, output on the right, for every analysis on the toolbar.
+Hwacha is one program, and its language is Rust. The simulation engine, [RoadRunner Nitro](https://github.com/gshinkimchi/libroadrunner_nitro), runs in the program. Hwacha has no server, no web page and no Python.
+
+Hwacha uses the layout of [Iridium](https://github.com/sys-bio/IridiumSimulator) from the Sauro Lab at the University of Washington. The control panel is on the left, the model is in the middle, and the output is on the right. This layout is the same for each analysis on the toolbar.
 
 ## Features
 
-- **Models.** Write Antimony in the editor, or import SBML or Antimony with **File > Import File**. Search BioModels with **File > Open from BioModels** to open a published model as a new project. 30 example models are built in.
-- **Time course.** Deterministic simulation. **Reset** runs once from the initial conditions. The **Stochastic** tab runs Gillespie with a seed, one run or an ensemble with its mean and sd.
-- **Steady state.** Concentrations, eigenvalues, Jacobian, elasticities, and flux and concentration control coefficients.
-- **Parameter scan.** Vary one value over a linear, log or listed range, as time courses or steady states.
-- **Plots.** 2D plots, a table view, and a 3D view. Sliders change parameters and initial values and re-run. **History** restores earlier runs.
-- **Calibrate.** Fit parameters to CSV, TSV or JSON data, or to a PEtab problem. Local, multistart and global methods run on the engine's fitting core. See [docs/CALIBRATION.md](docs/CALIBRATION.md).
-- **Validate.** Three checks: ModelMRI (residual patterns), rate law checks and structural checks.
-- **Bifurcation.** Equilibrium continuation with fold, branch point and Hopf detection, by [bifurcata-rs](https://github.com/sys-bio/bifurcata-rs).
-- **Pathway.** [PathwayDesigner](https://github.com/sys-bio/PathwayDesigner-rs) runs in its own tab. Diagram edits reach the model only after **Apply to model**, as a diff you review.
-- **Export.** Antimony, SBML (with the diagram as SBML Layout and Render), SED-ML, COMBINE archive (.omex), results as CSV, the plot as PNG or vector PDF (or copied as PNG), and a Python script. Calibrate also exports its result as JSON, trajectories as CSV and a reproduction script.
-- **Assistant.** A chat bar that floats at the bottom of the window (there is no Assistant tab). It uses Claude Code, Codex, an Anthropic or OpenAI-compatible API key, or a local model server, chosen under its **+** button. Replies render as Markdown. Chats are saved in `<data dir>/chats/`, one file each. Reopen a past chat and the AI gets its whole saved history again, or delete it with the trash icon (press it twice). The chevron folds the conversation away so the plot stays in view. It has three skills (`tellurium`, `pathway-modeling`, `mca`) and an optional skill router, Layla, that runs on your computer. Layla's weights (about 840 MB) download only when you press **Download Layla**. Model changes from the assistant come back as a diff you apply.
-- **MCP.** `hwacha mcp` lets an outside AI client such as Claude Code or Codex load a model, simulate, fit, validate and export through Hwacha's engine. See [docs/MCP.md](docs/MCP.md).
+- **Models.** Write Antimony in the editor, or import SBML or Antimony with **File > Import File**. To find a published model in BioModels and open it as a new project, use **File > Open from BioModels**. The app contains 30 example models.
+- **Time course.** This is a deterministic simulation. **Reset** runs the simulation one time from the initial conditions. The **Stochastic** tab runs the Gillespie method with a seed. It does one run, or an ensemble with its mean and sd.
+- **Steady state.** Hwacha calculates concentrations, eigenvalues, the Jacobian and elasticities. It also calculates flux control coefficients and concentration control coefficients.
+- **Parameter scan.** Change one value through a linear range, a log range or a list. The results are time courses or steady states.
+- **Plots.** Hwacha has 2D plots, a table view and a 3D view. The sliders change parameters and initial values, and then the simulation runs again. **History** restores earlier runs.
+- **Calibrate.** Fit parameters to CSV, TSV or JSON data, or to a PEtab problem. The local, multistart and global methods run on the fitting core of the engine. Refer to [docs/CALIBRATION.md](docs/CALIBRATION.md).
+- **Validate.** There are three checks: ModelMRI (residual patterns), rate law checks and structural checks.
+- **Bifurcation.** [bifurcata-rs](https://github.com/sys-bio/bifurcata-rs) does equilibrium continuation. It finds folds, branch points and Hopf points.
+- **Pathway.** [PathwayDesigner](https://github.com/sys-bio/PathwayDesigner-rs) runs in its own tab. Diagram edits go to the model only after you click **Apply to model**. Hwacha shows the edits as a diff for your review.
+- **Export.** Hwacha exports these items:
+  - The model as Antimony or SBML. The SBML file includes the diagram as SBML Layout and Render.
+  - SED-ML and a COMBINE archive (.omex).
+  - The results as CSV.
+  - The plot as PNG or vector PDF. You can also copy the plot as PNG.
+  - A Python script.
+  - From Calibrate: the result as JSON, the trajectories as CSV, and a reproduction script.
+- **Assistant.** The assistant is a chat bar at the bottom of the window. There is no Assistant tab.
+  - **AI source.** Click the **+** button to select Claude Code, Codex, an API key or a local model server. The API key can be for Anthropic or for an OpenAI-compatible service.
+  - **Chats.** Replies show as Markdown. Hwacha saves each chat as one file in `<data dir>/chats/`. When you open an old chat again, the AI gets the full saved history. To delete a chat, click the trash icon two times.
+  - **View.** Click the chevron to hide the conversation and keep the plot in view.
+  - **Skills.** The assistant has three skills: `tellurium`, `pathway-modeling` and `mca`. Layla is an optional skill router that runs on your computer. The Layla weights (approximately 840 MB) download only when you click **Download Layla**.
+  - **Model changes.** The assistant shows each model change as a diff, and you apply it.
+- **MCP.** `hwacha mcp` connects an external AI client, such as Claude Code or Codex, to the Hwacha engine. The client can load a model, simulate, fit, validate and export. Refer to [docs/MCP.md](docs/MCP.md).
 
-Hwacha never runs, finds or installs Python. The exported Python scripts are for you to run in your own Python with `tellurium_nitro`.
+Hwacha does not run, find or install Python at any time. You run the exported Python scripts in your own Python with `tellurium_nitro`.
 
 ## Download
 
-Choose one file for your computer from the [latest GitHub Release](https://github.com/gshinkimchi/hwacha/releases/latest). Each download is the whole app: one program with the Nitro engine built in. There is no installer. Hwacha does not use Python, does not install anything outside the place you put it, and does not touch any Python or other software already on your computer. Your projects are saved in your user data folder. To remove the app, delete it.
+Download the file for your computer from the [latest GitHub Release](https://github.com/gshinkimchi/hwacha/releases/latest). Each file contains the full app, which is one program that includes the Nitro engine. There is no installer.
+
+Hwacha does not use Python. It does not install files outside the folder where you put it. It does not change Python or other software on your computer. Hwacha saves your projects in your user data folder. To remove the app, delete it.
 
 - **macOS 14 or newer (Apple Silicon)**: `Hwacha-<version>-macos-arm64.dmg`
 - **macOS 14 or newer (Intel)**: `Hwacha-<version>-macos-x86_64.dmg`
 - **Windows (x64)**: `Hwacha-<version>-windows-x64.zip`
 - **Linux (x86_64)**: `Hwacha-<version>-linux-x86_64.tar.gz`
 
-To try the newest code, use the [dev build](https://github.com/gshinkimchi/hwacha/releases/tag/dev). It is rebuilt from `main` on every push, with the same four files named `Hwacha-<version>-dev-...`. It is a prerelease, so it may be less stable than the latest release.
+For the newest code, use the [dev build](https://github.com/gshinkimchi/hwacha/releases/tag/dev). Each push to `main` builds it again. It has the same four files, with names that start with `Hwacha-<version>-dev-...`. The dev build is a prerelease. Thus, it can be less stable than the latest release.
 
-The downloads are not signed by Apple or Microsoft, so the system asks once before the first open.
+Apple and Microsoft did not sign these files. Thus, the system asks for your approval one time, before you open the app for the first time.
 
 **macOS**
 
-1. Open the `.dmg`, drag **Hwacha** onto the **Applications** folder, and wait for the copy to finish.
-2. Open **Hwacha** from **Applications**. When macOS says it cannot be opened, click **Done**.
-3. Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Hwacha. Confirm with your password.
+1. Open the `.dmg` file.
+2. Drag **Hwacha** onto the **Applications** folder, and wait until the copy is complete.
+3. Open **Hwacha** from **Applications**.
+4. When macOS tells you that it cannot open the app, click **Done**.
+5. Open **System Settings → Privacy & Security**.
+6. Scroll down, and click **Open Anyway** adjacent to Hwacha.
+7. Enter your password to approve.
 
-Or paste this into Terminal once, then open Hwacha normally: `xattr -dr com.apple.quarantine /Applications/Hwacha.app`
+As an alternative to steps 3 through 7, run this command one time in Terminal. Then open Hwacha.
+
+`xattr -dr com.apple.quarantine /Applications/Hwacha.app`
 
 **Windows**
 
-1. Right-click the `.zip` and choose **Extract All**. Put `Hwacha.exe` wherever you like.
-2. Double-click `Hwacha.exe`. If SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
+1. Right-click the `.zip` file and select **Extract All**.
+2. Put `Hwacha.exe` in a folder of your choice.
+3. Double-click `Hwacha.exe`.
+4. If SmartScreen shows "Windows protected your PC", click **More info → Run anyway**.
 
 **Linux**
 
 1. Extract the archive: `tar -xzf Hwacha-<version>-linux-x86_64.tar.gz`
-2. Run `Hwacha/hwacha`. It needs a desktop session with OpenGL, which normal desktop installs have.
+2. Run `Hwacha/hwacha`.
 
-See [Build from source](#build-from-source) to build it yourself.
+On Linux, the app must have a desktop session with OpenGL. Usual desktop installations include OpenGL.
+
+To build the app yourself, refer to [Build from source](#build-from-source).
 
 ## Your first five minutes
 
-On first launch, Hwacha creates a project called "Starter Project" with this model. Later launches open the project you used last.
+When you start Hwacha for the first time, it makes a project with the name "Starter Project". The project contains the model below. After that, Hwacha opens the last project that you used.
 
 ```
 A -> B; k1*A
@@ -81,18 +116,23 @@ B = 0; C = 0
 A = 10
 ```
 
-A turns into B at rate `k1*A`, and B turns into C at rate `k2*B`. A starts at 10.
+A changes into B at the rate `k1*A`. B changes into C at the rate `k2*B`. The initial value of A is 10.
 
-1. Press **Simulate** (⌘↵, Ctrl+Enter on Windows and Linux). The plot shows A falling, B rising then falling, and C rising.
-2. Turn on **View > Sliders** and drag `k1` or `k2`. **Copy Slider Values to Model** writes the values into the model text.
-3. Choose **Steady State** on the left and press **Compute**.
-4. Pick another model from **File > Examples**, or open one with **File > Open from BioModels**.
+1. Click **Simulate** (⌘↵, or Ctrl+Enter on Windows and Linux). In the plot, A decreases, B increases and then decreases, and C increases.
+2. Select **View > Sliders**.
+3. Drag `k1` or `k2`.
+4. To write the slider values into the model text, click **Copy Slider Values to Model**.
+5. Select **Steady State** on the left.
+6. Click **Compute**.
+7. Select a different model from **File > Examples**, or open one with **File > Open from BioModels**.
 
-Projects save themselves about once a second after a change. A project keeps the model, the simulation and scan settings, the plotted variables, the sliders and the run history. It is a JSON file in your user data folder (on macOS, `~/Library/Application Support/Hwacha/projects`). The Pathway, Calibrate, Validate and Bifurcation tabs are not saved with the project. Assistant chats are saved on their own, in the `chats` folder of the same data folder.
+Hwacha saves a project automatically, approximately one second after a change. A project contains the model, the simulation settings, the scan settings, the plotted variables, the sliders and the run history. The project is a JSON file in your user data folder. On macOS, this folder is `~/Library/Application Support/Hwacha/projects`.
+
+The project does not include the Pathway, Calibrate, Validate and Bifurcation tabs. Hwacha saves the assistant chats separately, in the `chats` folder of the same data folder.
 
 ## Build from source
 
-You need Rust 1.95 or newer ([rustup](https://rustup.rs)) and git. Cargo fetches the engine, bifurcata-rs and PathwayDesigner by git.
+You must have git and Rust 1.99 or newer ([rustup](https://rustup.rs)). Cargo uses git to get the engine, bifurcata-rs and PathwayDesigner.
 
 ```sh
 git clone https://github.com/gshinkimchi/hwacha.git
@@ -101,46 +141,57 @@ scripts/dev.sh                                         # build and run (release 
 cargo build --release --manifest-path app/Cargo.toml   # binary at app/target/release/hwacha
 ```
 
-Build without the assistant (no assistant chat bar, no `ai.*` handlers, no Layla):
+To build the app without the assistant, use this command. This build has no chat bar, no `ai.*` handlers and no Layla.
 
 ```sh
 cargo build --release --no-default-features --manifest-path app/Cargo.toml
 ```
 
-Command-line options of the binary: `hwacha --version`, `hwacha --smoke` (simulates a built-in example without a window), and `hwacha mcp [--root DIR]`.
+The binary has these command-line options:
 
-Tests:
+- `hwacha --version` shows the version.
+- `hwacha --smoke` simulates a built-in example without a window.
+- `hwacha mcp [--root DIR]` starts the MCP server.
+
+To run the tests, use these commands:
 
 ```sh
 cargo test --manifest-path app/Cargo.toml
 cargo test --workspace --manifest-path engine/Cargo.toml
 ```
 
-Packages: `scripts/package-mac.sh [VERSION]` builds `build/Hwacha.app` and a `.dmg` for the Mac it runs on (Apple Silicon or Intel). Pushing a tag such as `v0.1.0` runs [.github/workflows/release.yml](.github/workflows/release.yml), which builds the macOS (Apple Silicon and Intel), Windows and Linux downloads and checks each with `scripts/smoke.sh`. A push to `main` does the same for the `dev` prerelease. See [docs/RUN.md](docs/RUN.md) for details.
+To make a package on a Mac, run `scripts/package-mac.sh [VERSION]`. The script builds `build/Hwacha.app` and a `.dmg` for the type of that Mac (Apple Silicon or Intel).
+
+When you push a tag such as `v0.1.0`, GitHub runs [.github/workflows/release.yml](.github/workflows/release.yml). This workflow builds the downloads for macOS (Apple Silicon and Intel), Windows and Linux. Then it does a check of each download with `scripts/smoke.sh`. A push to `main` does the same for the `dev` prerelease. For more data, refer to [docs/RUN.md](docs/RUN.md).
 
 ## Architecture
 
-`app/` is the desktop app (crate `hwacha`): eframe 0.37 with glow, and the egui-elegance widgets. It calls the engine in the same process. `engine/` is the crate `hwacha-engine`, which holds the model session and a registry of named handlers such as `calib.fit` or `export.sbml`. Each feature is its own crate in `engine/features/` (`ai`, `bifurcation`, `calibration`, `export`, `layla`, `pathway`, `sbmlimport`, `validation`) and adds its handlers in `app/src/registry.rs`. The app's tabs and `hwacha mcp` call the same handlers. Handler payloads are in [docs/CONTRACTS.md](docs/CONTRACTS.md). PathwayDesigner's `pd-app` is vendored in `vendor/pathway-designer` with `hwacha.patch` applied.
+- `app/` is the desktop app (crate `hwacha`). It uses eframe 0.37 with glow, and the egui-elegance widgets. It calls the engine in the same process.
+- `engine/` is the crate `hwacha-engine`. It contains the model session and a registry of named handlers, such as `calib.fit` or `export.sbml`.
+- `engine/features/` contains one crate for each feature: `ai`, `bifurcation`, `calibration`, `export`, `layla`, `pathway`, `sbmlimport` and `validation`. Each feature adds its handlers in `app/src/registry.rs`.
+- `vendor/pathway-designer` contains a copy of `pd-app` from PathwayDesigner, with `hwacha.patch` applied.
+
+The app tabs and `hwacha mcp` call the same handlers. For the handler payloads, refer to [docs/CONTRACTS.md](docs/CONTRACTS.md).
 
 ## Documents
 
 - [docs/SPEC.md](docs/SPEC.md): the window and each tab.
-- [docs/RUN.md](docs/RUN.md): building, packaging and data folders.
-- [docs/CALIBRATION.md](docs/CALIBRATION.md): the fitting methods.
-- [docs/MCP.md](docs/MCP.md): connecting an outside AI client.
-- [docs/CONTRACTS.md](docs/CONTRACTS.md): handler payloads.
+- [docs/RUN.md](docs/RUN.md): how to build and package the app, and the data folders.
+- [docs/CALIBRATION.md](docs/CALIBRATION.md): the methods that fit a model to data.
+- [docs/MCP.md](docs/MCP.md): how to connect an external AI client.
+- [docs/CONTRACTS.md](docs/CONTRACTS.md): the handler payloads.
 - **Help > Antimony Reference** in the app: the model language.
 
-## Credits and licence
+## Credits and license
 
 - [libroadrunner_nitro](https://github.com/gshinkimchi/libroadrunner_nitro): the RoadRunner Nitro engine, antimony-rs and sbml-io, by gshinkimchi.
 - [bifurcata-rs](https://github.com/sys-bio/bifurcata-rs) and [PathwayDesigner-rs](https://github.com/sys-bio/PathwayDesigner-rs) from sys-bio.
-- [Iridium](https://github.com/sys-bio/IridiumSimulator) by the Sauro Lab, University of Washington. Upstream work was supported by NIH/NIBIB grant P41EB023912. Hwacha is independent and is not endorsed by the upstream authors or funders.
+- [Iridium](https://github.com/sys-bio/IridiumSimulator) by the Sauro Lab, University of Washington. NIH/NIBIB grant P41EB023912 supported the upstream work. Hwacha is independent. The upstream authors and funders do not endorse it.
 - [egui](https://github.com/emilk/egui) and egui-elegance for the interface.
-- The assistant's agent definition and skills are adapted from the SB Modeling Agent.
+- The SB Modeling Agent is the source of the agent definition and the skills of the assistant. Hwacha uses adapted versions.
 
-Hwacha is released under the [MIT License](LICENSE.md). Third-party material in this repository keeps its own terms and is not covered by that licence:
+The license of Hwacha is the [MIT License](LICENSE.md). This license does not apply to the third-party material in this repository. That material keeps its own terms:
 
 - `vendor/pathway-designer`: MIT, copyright Herbert Sauro. See its [LICENSE](vendor/pathway-designer/LICENSE).
-- `app/assets/annotate`: BiGG Models, ChEBI and BioModels data. The BiGG Models licence limits legacy content to educational, research and non-profit use. See [DATA-SOURCES.md](app/assets/annotate/DATA-SOURCES.md).
-- `engine/features/ai/assistant/skills`: includes text from Herbert M. Sauro's *Systems Biology* books, copyright Herbert M. Sauro, all rights reserved.
+- `app/assets/annotate`: data from BiGG Models, ChEBI and BioModels. The BiGG Models license permits only educational, research and non-profit use of the legacy content. See [DATA-SOURCES.md](app/assets/annotate/DATA-SOURCES.md).
+- `engine/features/ai/assistant/skills`: this folder includes text from Herbert M. Sauro's *Systems Biology* books, copyright Herbert M. Sauro, all rights reserved.

@@ -4,7 +4,7 @@ Downloads are on the [GitHub Releases page](https://github.com/gshinkimchi/hwach
 
 ## Build and run from source
 
-Install Rust 1.95 or newer and git. Then, in the repository:
+Install Rust 1.99 or newer and git. Then, in the repository:
 
 ```sh
 scripts/dev.sh                                         # cargo run --release for app/, extra arguments go to hwacha
