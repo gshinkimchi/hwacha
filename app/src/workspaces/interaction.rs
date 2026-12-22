@@ -92,6 +92,9 @@ impl Workspace for Interaction {
             None => {}
         }
     }
+    fn running(&mut self) -> bool { self.map.job.is_some() || self.bode.running() }
+    // the engine call has no cancel: its result is dropped when it ends
+    fn stop(&mut self) { self.map.job = None; self.bode.bridge_stop(); }
     fn name(&self) -> &'static str { "analyze" }
     fn tab_label(&self) -> &str { "Analyze" }
 
@@ -114,7 +117,7 @@ impl Workspace for Interaction {
         ui.strong(self.method.title());
         ui.separator();
         match self.method {
-            Method::Map => self.map.output(ui),
+            Method::Map => self.map.output(ui, ctx),
             Method::FrequencyResponse => self.bode.output(ui, ctx),
         }
     }
@@ -132,6 +135,8 @@ impl Workspace for Interaction {
         self.method = saved.method;
         self.bode.settings = saved.frequency_response;
     }
+    // the frequency response clears itself when the model text changes
+    fn clear_results(&mut self) { (self.map.job, self.map.map, self.map.error) = (None, None, None); }
 }
 
 struct MapPanel {
@@ -142,6 +147,8 @@ struct MapPanel {
     scaled: bool,
     job: Option<Job<InteractionMap>>,
     map: Option<InteractionMap>,
+    /// The model text the map was made from.
+    src: String,
     /// node positions, 0..1 in the canvas
     pos: Vec<Pos2>,
     picked: Option<usize>,
@@ -150,7 +157,7 @@ struct MapPanel {
 
 impl Default for MapPanel {
     fn default() -> Self {
-        Self { point: 0, time: "10".into(), orbit: false, self_loops: true, scaled: false, job: None, map: None, pos: vec![], picked: None, error: None }
+        Self { point: 0, time: "10".into(), orbit: false, self_loops: true, scaled: false, job: None, map: None, src: String::new(), pos: vec![], picked: None, error: None }
     }
 }
 
@@ -179,6 +186,7 @@ impl MapPanel {
             orbit: self.orbit.then_some((tc.start_time, tc.end_time, tc.number_of_points)),
         };
         let src = ctx.antimony().to_string();
+        self.src = src.clone();
         self.error = None;
         self.job = Some(ctx.runner.spawn(move |_| hwacha_engine::interaction_map(&src, &req)));
     }
@@ -195,11 +203,12 @@ impl MapPanel {
         ui.add(Checkbox::new(&mut self.scaled, "Edge width by |J| X(source) / X(target)"));
         let time = self.time.trim().parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0);
         let why = (self.point == 2 && time.is_none()).then(|| "Time must be a number, 0 or more".to_string());
-        let running = self.job.is_some();
-        if ui.add(Button::new("Make Interaction Map").accent(Accent::Green).enabled(why.is_none() && !running).disabled_reason(why)).clicked() {
+        if self.job.is_some() {
+            if crate::jobs::stop_clicked(&ui.add(Button::new("Stop").accent(Accent::Red))) { self.job = None; }
+            ui.spinner();
+        } else if crate::jobs::run_clicked(&ui.add(Button::new("Make Interaction Map").accent(Accent::Green).enabled(why.is_none()).disabled_reason(why))) {
             self.start(ctx);
         }
-        if running { ui.spinner(); }
         let Some(m) = &self.map else { return };
         let muted = Theme::current(ui.ctx()).palette.text_muted;
         ui.label(egui::RichText::new(format!("{} at the {}. Symbolic signs are not shown: the engine gives J numerically.", m.jacobian, m.point)).color(muted).small());
@@ -215,9 +224,10 @@ impl MapPanel {
         });
     }
 
-    fn output(&mut self, ui: &mut egui::Ui) {
+    fn output(&mut self, ui: &mut egui::Ui, ctx: &AppCtx) {
         if let Some(e) = &self.error { Callout::new(CalloutTone::Danger).title("Interaction map failed").body(e.clone()).tinted().show(ui, |_| {}); }
         let Some(m) = &self.map else { ui.label("Press Make Interaction Map in the control panel."); return };
+        super::stale_note(ui, self.job.is_none() && self.src != ctx.antimony(), "Make Interaction Map");
         let pal = Theme::current(ui.ctx()).palette;
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::hover());
         let rect = resp.rect;

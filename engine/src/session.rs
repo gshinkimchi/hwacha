@@ -216,6 +216,9 @@ pub struct ModelInfo {
     pub rate_rules: Vec<String>,
     pub assignment_rules: Vec<String>,
     pub rule_species: Vec<String>,
+    /// The unit of time the model declares (`unit time_unit = 60 second` gives "min"); None: it declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -263,6 +266,17 @@ pub fn load(source: &str) -> Result<RoadRunner, Error> {
     Ok(rr)
 }
 
+/// Antimony's `time_unit`, as a short name. Only one unit of seconds is a time; others give None.
+fn time_unit(sbml: &str) -> Option<String> {
+    if !sbml.contains("\"time_unit\"") { return None; } // most models: no second read of the SBML
+    let model = sbml_io::read(sbml).ok()?.document.model?;
+    let [u] = model.unit_definitions.iter().find(|d| d.id == "time_unit")?.units.as_slice() else { return None };
+    if u.kind != "second" || u.exponent.unwrap_or(1.0) != 1.0 { return None; }
+    let seconds = u.multiplier.unwrap_or(1.0) * 10f64.powi(u.scale.unwrap_or(0));
+    let named = [(1e-6, "µs"), (1e-3, "ms"), (1.0, "s"), (60.0, "min"), (3600.0, "h"), (86400.0, "days")];
+    Some(named.iter().find(|n| (seconds / n.0 - 1.0).abs() < 1e-9).map_or_else(|| format!("{seconds} s"), |n| n.1.into()))
+}
+
 /// Variables of <assignmentRule variable="..."> in the model's SBML (tellurium_nitro reads them the same way).
 pub fn assignment_rule_ids(rr: &RoadRunner) -> Vec<String> {
     let sbml = rr.get_sbml().unwrap_or_default();
@@ -282,6 +296,15 @@ pub fn rule_species(rr: &RoadRunner) -> Vec<String> {
     assignment_rule_ids(rr).into_iter().filter(|s| !params.contains(s) && !comps.contains(s)).collect()
 }
 
+/// Python's repr(float), for the scripts Hwacha writes: fixed for exponents -4..16, else `1e-05` / `1e+16`.
+pub fn py_float(x: f64) -> String {
+    if !x.is_finite() { return if x.is_nan() { "nan".into() } else if x > 0.0 { "inf".into() } else { "-inf".into() }; }
+    let s = format!("{x:e}");
+    let (m, e) = s.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap();
+    if (-4..16).contains(&e) { format!("{x:?}") } else { format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()) }
+}
+
 /// UI names -> roadrunner selectors. Bare species = concentration; "S1'" = d[S1]/dt like COPASI's S1.Rate.
 pub fn selectors(rr: &RoadRunner, names: &[String]) -> Vec<String> {
     let species = species(rr);
@@ -292,10 +315,17 @@ pub fn selectors(rr: &RoadRunner, names: &[String]) -> Vec<String> {
     }).collect()
 }
 
+/// The one-name form of [`selectors`].
+pub fn selector(rr: &RoadRunner, name: &str) -> String { selectors(rr, &[name.to_string()]).remove(0) }
+
+/// A selector's amount form: `[S1]` -> `S1` (to roadrunner a bare species id is the amount). Others are unchanged.
+pub fn amount(selector: &str) -> &str { selector.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(selector) }
+
 fn species(rr: &RoadRunner) -> Vec<String> { let mut s = rr.floating_ids(); s.extend(rr.boundary_ids()); s }
 
-/// Apply variableValues and the scan point to `rr`, setting initial conditions first.
-pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOptions>) -> Result<(), Error> {
+/// Apply variableValues and the scan point to `rr`, setting initial conditions first. `reset`: the run starts from the
+/// initial state, so initial assignments (`S1 = 2*p`) are evaluated again with the new values.
+pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOptions>, reset: bool) -> Result<(), Error> {
     let mut items = values.clone();
     if let Some(s) = scan {
         items.retain(|(k, _)| *k != s.varying_parameter);
@@ -310,6 +340,11 @@ pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOpti
             return Err(Error::value(format!("'{name}' is set by an assignment rule; change the rule or its inputs instead.")));
         }
         rr.set_value(name, *v)?;
+    }
+    if reset {
+        rr.reset()?;
+        // the reset also puts back species and rate-rule targets set by their own id
+        for (name, v) in items.iter().filter(|(name, _)| !name.starts_with("init(")) { rr.set_value(name, *v)?; }
     }
     Ok(())
 }
@@ -326,7 +361,12 @@ fn grid(rr: &mut RoadRunner, p: &TimeCourseRequest, sel: &[String]) -> Result<Ve
 }
 
 #[derive(Default)]
-pub struct Session { source: Option<String>, rr: Option<RoadRunner>, dirty_init: bool }
+pub struct Session {
+    source: Option<String>,
+    rr: Option<RoadRunner>,
+    /// init(...) names set since the model was loaded ("" after a restored state: anything may differ)
+    dirty_init: Vec<String>,
+}
 
 impl Session {
     pub fn new() -> Session { Session::default() }
@@ -337,7 +377,7 @@ impl Session {
     /// because the state file can include initial conditions changed by sliders.
     pub fn restore_state(&mut self, source: &str, path: &std::path::Path) -> Result<(), Error> {
         self.model(Some(source))?.load_state(path).map_err(Error::runtime)?;
-        self.dirty_init = true;
+        self.dirty_init.push(String::new());
         Ok(())
     }
 
@@ -346,32 +386,43 @@ impl Session {
         if let Some(s) = source.filter(|s| Some(*s) != self.source.as_deref()) {
             self.rr = Some(load(s)?);
             self.source = Some(s.to_string());
-            self.dirty_init = false;
+            self.dirty_init.clear();
         }
         self.rr.as_mut().ok_or_else(|| Error::runtime("No model loaded."))
     }
 
     /// resetAll keeps init(...) values set earlier, so a slider moved back to its default would stay applied:
-    /// reload the model instead.
-    fn reset(&mut self) -> Result<&mut RoadRunner, Error> {
-        if self.dirty_init {
+    /// reload the model instead. Not when the coming run sets the same species again (a scan or a drag over an
+    /// initial value): the reload is most of the time of such a point.
+    fn reset(&mut self, values: &Values, scan: &Option<ScanOptions>) -> Result<&mut RoadRunner, Error> {
+        let again = |n: &String| n.starts_with("init([")
+            && (values.iter().any(|(k, _)| k == n) || scan.as_ref().is_some_and(|s| s.varying_parameter == *n));
+        if !self.dirty_init.iter().all(again) {
             self.rr = Some(load(self.source.as_deref().unwrap())?);
-            self.dirty_init = false;
+            self.dirty_init.clear();
         } else {
             self.model(None)?.reset_all()?;
         }
         self.model(None)
     }
 
-    fn apply(&mut self, values: &Values, scan: &Option<ScanOptions>) -> Result<(), Error> {
+    fn apply(&mut self, values: &Values, scan: &Option<ScanOptions>, reset: bool) -> Result<(), Error> {
         // Even if a later setter fails, the initial values may already have changed.
-        self.dirty_init |= values.iter().any(|(name, _)| name.starts_with("init("))
-            || scan.as_ref().is_some_and(|s| s.varying_parameter.starts_with("init("));
-        apply(self.model(None)?, values, scan)
+        for name in values.iter().map(|(name, _)| name).chain(scan.iter().map(|s| &s.varying_parameter)) {
+            if name.starts_with("init(") && !self.dirty_init.contains(name) { self.dirty_init.push(name.clone()); }
+        }
+        apply(self.model(None)?, values, scan, reset)
     }
 
+    /// Load `source` fresh and list its ids and values. The same text again is also a new load: the kept model holds the
+    /// state of its last run. None lists the kept model as it is.
     pub fn load_model(&mut self, source: Option<&str>) -> Result<ModelInfo, Error> {
-        let rr = self.model(source)?;
+        if let Some(s) = source {
+            self.rr = Some(load(s)?);
+            self.source = Some(s.to_string());
+            self.dirty_init.clear();
+        }
+        let rr = self.model(None)?;
         let rules = assignment_rule_ids(rr);
         let vals = |rr: &mut RoadRunner, ids: Vec<String>, conc: bool| -> Result<Values, Error> {
             ids.into_iter().filter(|s| !rules.contains(s))
@@ -385,6 +436,7 @@ impl Session {
             rate_rules: rr.rate_rule_ids(),
             assignment_rules: rr.global_parameter_ids().into_iter().filter(|p| rules.contains(p)).collect(),
             rule_species: rule_species(rr),
+            time_unit: time_unit(&rr.get_sbml().unwrap_or_default()),
         })
     }
 
@@ -395,8 +447,8 @@ impl Session {
         if p.stochastic.is_some() {
             return gillespie(self.source.as_deref().unwrap(), p, cancel);
         }
-        if p.reset_initial_conditions { self.reset()?; }
-        self.apply(&p.variable_values, &p.parameter_scan_options)?;
+        if p.reset_initial_conditions { self.reset(&p.variable_values, &p.parameter_scan_options)?; }
+        self.apply(&p.variable_values, &p.parameter_scan_options, p.reset_initial_conditions)?;
         p.integrator.apply(self.model(None)?)?;
         let sel = time_first(&p.selection_list);
         let rows = grid(self.model(None)?, p, &sel)?;
@@ -405,8 +457,8 @@ impl Session {
 
     fn solve_steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<(&mut RoadRunner, f64), Error> {
         self.model(source)?;
-        self.reset()?;
-        self.apply(&p.variable_values, &p.parameter_scan_options)?;
+        self.reset(&p.variable_values, &p.parameter_scan_options)?;
+        self.apply(&p.variable_values, &p.parameter_scan_options, true)?;
         let rr = self.model(None)?;
         p.solver.apply(rr)?;
         let value = rr.steady_state()?;
@@ -444,8 +496,8 @@ impl Session {
 
     pub fn bode(&mut self, source: Option<&str>, p: &BodeRequest) -> Result<BodeResult, Error> {
         self.model(source)?;
-        self.reset()?;
-        self.apply(&p.variable_values, &None)?;
+        self.reset(&p.variable_values, &None)?;
+        self.apply(&p.variable_values, &None, true)?;
         let rr = self.model(None)?;
         let rate_rules = rr.rate_rule_ids();
         if let Some(output) = p.outputs.iter().find(|name| rate_rules.contains(name)) {
@@ -488,13 +540,15 @@ pub fn gillespie_with_progress(source: &str, p: &TimeCourseRequest, traces: usiz
     if !p.reset_initial_conditions {
         return Err(Error::value("Stochastic runs start from the initial conditions; turn on 'Reset initial conditions'."));
     }
+    // the engine checks the points but not the range: NaN never returns, a reversed one is a flat line
+    if !(p.end_time > p.start_time && (p.end_time - p.start_time).is_finite()) {
+        return Err(Error::value("need end > start and at least 2 points"));
+    }
     let sel = time_first(&p.selection_list);
     let mut g = load(source)?;
-    apply(&mut g, &p.variable_values, &p.parameter_scan_options)?;
-    g.reset()?; // init(...) values into the state
+    apply(&mut g, &p.variable_values, &p.parameter_scan_options, true)?;
     // species as amounts (molecule counts), what Gillespie counts: a bare id is the amount, [S1] the concentration
-    let s: Vec<String> = selectors(&g, &sel).into_iter()
-        .map(|x| x.strip_prefix('[').and_then(|y| y.strip_suffix(']')).map_or(x.clone(), str::to_string)).collect();
+    let s: Vec<String> = selectors(&g, &sel).iter().map(|x| amount(x).to_string()).collect();
     g.set_selections(&s)?;
     // a rate like k*S*S stays positive at S = 1: without this, S2 + S2 -> .. took S to -1, -3, .. and
     // the growing rate froze time. Blocking such a firing is the same process with that rate 0 there.

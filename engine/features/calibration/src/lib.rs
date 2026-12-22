@@ -19,7 +19,7 @@ pub mod expr;
 mod nitro;
 pub mod opt;
 
-use hwacha_engine::{serde_json::{json, Value}, Ctx, Error, Handler, RoadRunner};
+use hwacha_engine::{py_float, serde_json::{json, Value}, Ctx, Error, Handler, RoadRunner};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -53,16 +53,6 @@ pub fn fmt_g(v: f64, prec: usize) -> String {
     let x: i32 = x.parse().unwrap();
     let strip = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
     if x >= -4 && x < prec as i32 { strip(&format!("{:.*}", (prec as i32 - 1 - x) as usize, v)) } else { format!("{}e{}{:02}", strip(m), if x < 0 { '-' } else { '+' }, x.abs()) }
-}
-
-/// Python repr(float).
-pub fn py_float(v: f64) -> String {
-    if !v.is_finite() { return fmt_g(v, 6); }
-    if v == 0.0 { return if v.is_sign_negative() { "-0.0".into() } else { "0.0".into() }; }
-    let e = format!("{v:e}");
-    let (m, x) = e.split_once('e').unwrap();
-    let x: i32 = x.parse().unwrap();
-    if (-4..16).contains(&x) { let s = format!("{v}"); if s.contains('.') { s } else { s + ".0" } } else { format!("{m}e{}{:02}", if x < 0 { '-' } else { '+' }, x.abs()) }
 }
 
 /// Python str() of a JSON value (numbers as Python prints int / float).
@@ -171,11 +161,9 @@ pub fn sigmas(problem: &Value) -> Result<Vec<Vec<f64>>, String> {
 // ---------------------------------------------------------------- model ids
 
 fn model_ids(rr: &RoadRunner) -> HashMap<String, String> {
-    let mut ids = HashMap::new();
-    for s in rr.floating_ids().into_iter().chain(rr.boundary_ids()) { ids.insert(s.clone(), format!("[{s}]")); }
-    for s in rr.global_parameter_ids().into_iter().chain(rr.compartment_ids()).chain(rr.reaction_ids()) { ids.insert(s.clone(), s); }
-    ids.insert("time".into(), "time".into());
-    ids
+    let ids = [rr.floating_ids(), rr.boundary_ids(), rr.global_parameter_ids(), rr.compartment_ids(), rr.reaction_ids(), vec!["time".into()]].concat();
+    let sel = hwacha_engine::selectors(rr, &ids);
+    ids.into_iter().zip(sel).collect()
 }
 
 /// 'init([S1])' / '[S1]' / 'S1' -> 'S1'.
@@ -526,53 +514,6 @@ pub fn run_fit(problem: &Value, source: &str, rr: RoadRunner, ctx: Option<&Ctx>)
     Ok(r)
 }
 
-// ---------------------------------------------------------------- antimony substitution
-
-/// Replace top-level `id = value` assignments (not `:=` rules, not inside comments) with new values;
-/// append missing ones before the final `end` (or at the end of a flat model).
-pub fn substitute_antimony(src: &str, values: &[(String, f64)]) -> String {
-    let comment = regex::Regex::new(r"//|#|/\*").unwrap();
-    let end = regex::Regex::new(r"\A\s*end\s*\z").unwrap();
-    let res: Vec<(regex::Regex, &String, f64)> = values.iter().map(|(k, v)| (regex::Regex::new(&format!(
-        r"\A(\s*(?:(?:const|var|species|compartment|formula|substanceOnly)\s+)*){}(\s*=)(.*)\z", regex::escape(k))).unwrap(), k, *v)).collect();
-    let mut done = vec![];
-    let (mut out, mut in_block) = (vec![], false);
-    for line in src.split('\n') {
-        let (mut prefix, mut code, mut cmt) = ("", line, "");
-        if in_block {
-            let Some(i) = line.find("*/") else { out.push(line.to_string()); continue };
-            (prefix, code) = line.split_at(i + 2);
-            in_block = false;
-        }
-        if let Some(m) = comment.find(code) {
-            (code, cmt) = code.split_at(m.start());
-            if m.as_str() == "/*" && !cmt.contains("*/") { in_block = true; }
-        }
-        let stmts: Vec<String> = code.split(';').map(|s| {
-            let mut s = s.to_string();
-            for (re, k, v) in &res {
-                if let Some(c) = re.captures(&s.clone()) {
-                    let rest = &c[3];
-                    if rest.starts_with('=') { continue; } // `==`
-                    let tail = &rest[rest.trim_end().len()..];
-                    s = format!("{}{k}{} {}{tail}", &c[1], &c[2], fmt_g(*v, 10));
-                    if !done.contains(*k) { done.push((*k).clone()); }
-                }
-            }
-            s
-        }).collect();
-        out.push(format!("{prefix}{}{cmt}", stmts.join(";")));
-    }
-    let add: Vec<String> = values.iter().filter(|(k, _)| !done.contains(k)).map(|(k, v)| format!("  {k} = {};  // fitted", fmt_g(*v, 10))).collect();
-    if !add.is_empty() {
-        match (0..out.len()).rev().find(|&i| end.is_match(&out[i])) {
-            Some(i) => { out.splice(i..i, add); }
-            None => out.extend(add.iter().map(|a| a.trim().to_string())),
-        }
-    }
-    out.join("\n")
-}
-
 // ---------------------------------------------------------------- handlers
 
 fn problem_of(payload: &Value) -> Result<&Value, Error> {
@@ -615,11 +556,15 @@ fn h_fit(ctx: &Ctx, payload: &Value) -> Result<Value, Error> {
     let (errors, _) = validate_problem(problem, &mut rr);
     if !errors.is_empty() { return Err(Error::value(format!("invalid calibration problem: {}", errors.join("; ")))); }
     let mids = model_ids(&rr);
+    // fixed at another value than the model's: the fit used it, so the fitted text needs it too
+    let fixed: Vec<(String, f64)> = problem["parameters"].as_array().into_iter().flatten().filter(|p| !truthy(p.get("fit"), true))
+        .filter_map(|p| Some((p["id"].as_str()?.to_string(), p["value"].as_f64()?)))
+        .filter(|(id, v)| mids.get(id).is_some_and(|sel| rr.get_value(sel).is_ok_and(|m| m != *v))).collect();
     let mut res = run_fit(problem, &src, rr, Some(ctx))?;
     if res["status"] == "cancelled" { res["cancelled"] = json!(true); }
     let est: Vec<(String, f64)> = res["parameters"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["estimate"].as_f64().unwrap()))
-        .filter(|(id, _)| mids.contains_key(id)).collect(); // condition parameters are not model values
-    res["antimony"] = json!(substitute_antimony(&src, &est));
+        .filter(|(id, _)| mids.contains_key(id)).chain(fixed).collect(); // condition parameters are not model values
+    res["antimony"] = json!(hwacha_pathway::set_values(&src, &est)?.0);
     Ok(res)
 }
 

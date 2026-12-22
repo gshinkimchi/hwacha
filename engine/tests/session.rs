@@ -279,3 +279,71 @@ fn registry_and_ctx() {
 fn duplicate_handler_panics() {
     Registry::new(vec![hwacha_engine::handlers(), hwacha_engine::handlers()]);
 }
+
+/// A changed parameter reaches the initial values assigned from it (`S1 = 2*p`), as editing the text does, in every
+/// kind of run; values set on states directly (a species, a rate-rule target) stay.
+#[test]
+fn initial_assignments_follow_changed_parameters() {
+    const M: &str = "J1: S1 -> S2; k*S1; k = 0.1; S1 = 2*p; S2 = 0; p = 5; z' = 0; z = 1";
+    let at0 = |values: &[(&str, f64)], stochastic: bool| {
+        let r = TimeCourseRequest { start_time: 0.0, end_time: 1.0, number_of_points: 2, selection_list: vec!["S1".into(), "z".into()],
+            variable_values: values.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            stochastic: stochastic.then(Default::default), ..Default::default() };
+        Session::new().time_course(Some(M), &r, &AtomicBool::new(false)).unwrap().rows[0][1..3].to_vec()
+    };
+    for stochastic in [false, true] {
+        assert_eq!(at0(&[("p", 10.0)], stochastic), [20.0, 1.0], "stochastic: {stochastic}");
+        assert_eq!(at0(&[("p", 10.0), ("S1", 7.0), ("z", 3.0)], stochastic), [7.0, 3.0], "stochastic: {stochastic}");
+        assert_eq!(at0(&[("p", 10.0), ("init([S1])", 6.0)], stochastic), [6.0, 1.0], "stochastic: {stochastic}");
+    }
+    let ss = |values: Vec<(String, f64)>| Session::new().steady_state(Some("J: A -> B; A - B; A = 2*p; B = 0; p = 5"),
+        &SteadyStateRequest { variable_values: values, ..Default::default() }).unwrap().concentrations[0].value;
+    assert!((ss(vec![("p".into(), 10.0)]) - 10.0).abs() < 1e-9, "the conserved total follows p");
+}
+
+/// The engine draws a reversed or non-finite time range as one flat point, or never returns.
+#[test]
+fn gillespie_refuses_an_empty_time_range() {
+    for (a, b) in [(5.0, 5.0), (5.0, 1.0), (0.0, f64::NAN), (0.0, f64::INFINITY)] {
+        let r = TimeCourseRequest { start_time: a, end_time: b, number_of_points: 2, selection_list: vec!["S".into()],
+            stochastic: Some(Default::default()), ..Default::default() };
+        let e = Session::new().time_course(Some("S -> ; k*S; k = 1; S = 10"), &r, &AtomicBool::new(false)).unwrap_err();
+        assert!(e.to_string().contains("end > start"), "{a}..{b}: {e}");
+    }
+}
+
+/// Runs that set the same initial values again skip the model reload; the numbers stay those of a new session, also
+/// when a species with an initial assignment, a parameter or another init value comes and goes.
+#[test]
+fn repeated_init_values_match_a_new_session() {
+    const M: &str = "compartment C = 2; species A in C, B in C, $X in C; J1: X -> A; k*X*C; J2: A -> B; k*A*C; k = 0.3; X = 4; A = 2*p; B = A; p = 5; E: at time > 3: k = 1";
+    let mut s = Session::new();
+    s.model(Some(M)).unwrap();
+    for values in [&[("init([X])", 1.0)][..], &[("init([X])", 2.0)], &[("init([X])", 2.0), ("p", 3.0)], &[("init([X])", 3.0), ("init([A])", 7.0)],
+                   &[("init([A])", 8.0), ("init([X])", 3.0)], &[("init([X])", 3.0)], &[("k", 0.5)], &[("init([X])", 5.0), ("C", 4.0)], &[("init([X])", 5.0)], &[]] {
+        let r = TimeCourseRequest { variable_values: values.iter().map(|(k, v)| (k.to_string(), *v)).collect(), ..tc(&["A", "B", "X", "k"]) };
+        let fresh = Session::new().time_course(Some(M), &r, &NO).unwrap().rows;
+        assert_eq!(s.time_course(None, &r, &NO).unwrap().rows, fresh, "{values:?}");
+    }
+}
+
+/// Loading the same text again is a new load: the listed values are the model's, not those the last run ended with.
+#[test]
+fn a_load_of_the_same_text_is_fresh() {
+    let src = "J: A -> ; k*A; A = 10; k = 1";
+    let mut s = Session::default();
+    let first = s.load_model(Some(src)).unwrap().floating_species;
+    s.time_course(None, &TimeCourseRequest { end_time: 5.0, number_of_points: 11, selection_list: vec!["A".into()], ..Default::default() }, &Default::default()).unwrap();
+    assert_eq!(s.load_model(Some(src)).unwrap().floating_species, first);
+}
+
+#[test]
+fn time_unit_is_the_declared_one() {
+    let unit = |line: &str| Session::new().load_model(Some(&format!("{line}\nS1 -> S2; k*S1\nk = 0.1; S1 = 10; S2 = 0\n"))).unwrap().time_unit;
+    assert_eq!(unit(""), None);
+    assert_eq!(unit("unit time_unit = second;").as_deref(), Some("s"));
+    assert_eq!(unit("unit time_unit = 60 second;").as_deref(), Some("min"));
+    assert_eq!(unit("unit time_unit = 86400 second;").as_deref(), Some("days"));
+    assert_eq!(unit("unit time_unit = 90 second;").as_deref(), Some("90 s"));
+    assert_eq!(unit("unit substance = 1e-9 mole;"), None);
+}

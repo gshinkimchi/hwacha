@@ -5,7 +5,7 @@ use crate::{
     bridge::{Call, Server},
     jobs::Job,
     project::{Example, Project, SliderState, Store, TimeCourseSettings},
-    sim,
+    sim::{self, MAX_ROWS, sample_indices},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use elegance::DockLayout;
@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, atomic::Ordering, mpsc};
 
 const NO_PROJECT: &str = "No project is open.";
-const MAX_ROWS: usize = 2000;
 
 #[derive(Default)]
 pub(crate) struct Dispatcher {
@@ -356,7 +355,7 @@ fn project_info(project: &Project) -> Value {
     json!({"id": project.id, "name": project.name})
 }
 
-fn valid_project_id(id: &str) -> bool {
+pub(crate) fn valid_project_id(id: &str) -> bool {
     !id.contains(['/', '\\', ':']) && !matches!(id, "" | "." | "..")
 }
 
@@ -491,7 +490,7 @@ fn handle(
                 "steady" => Tab::Steady,
                 _ => tab_named(app, layout, view).ok_or("Unknown screenshot view.")?,
             };
-            layout.activate(&tab);
+            crate::app::bring(layout, tab);
             return Ok(Later(Wait::Capture(tab, if plot { Capture::Plot } else { Capture::Tab })));
         }
         "ui.show" => return show(app, layout, ctx, args),
@@ -559,7 +558,7 @@ fn handle(
         }
         "sliders.set" | "sliders.reset" => sliders(app, layout, ctx, action, args),
         "sliders.copyToModel" => {
-            if let Some(text) = crate::panels::slider_model_text(project(app)?, &app.editor.text) {
+            if let Some(text) = crate::panels::slider_model_text(project(app)?, &app.editor.text)? {
                 app.editor.replace(text);
                 app.model_changed(0.0);
                 Ok(Later(Wait::Load(Value::Null, false)))
@@ -744,6 +743,8 @@ fn tab_named(app: &State, layout: &DockLayout<Tab>, label: &str) -> Option<Tab> 
         .tabs()
         .into_iter()
         .copied()
+        // a workspace has a tab in the dock only while it is chosen
+        .chain((0..app.workspaces.len()).map(Tab::Workspace))
         .find(|tab| app.tab_label(*tab).eq_ignore_ascii_case(label))
 }
 
@@ -846,11 +847,6 @@ fn simulate(
         Tab::Plot
     });
     Ok(Later(Wait::Run(RunReply::Simulation(task), None)))
-}
-
-fn sample_indices(len: usize) -> impl Iterator<Item = usize> {
-    let count = len.min(MAX_ROWS);
-    (0..count).map(move |i| i * len.saturating_sub(1) / count.saturating_sub(1).max(1))
 }
 
 fn table(columns: &[String], rows: &[Vec<f64>]) -> Value {
@@ -1009,7 +1005,7 @@ fn workspace(
     let result = app.with_workspace(index, ctx, |workspace, ctx| {
         workspace.bridge_start(ctx, command, args)
     })?;
-    layout.activate(&Tab::Workspace(index));
+    crate::app::bring(layout, Tab::Workspace(index));
     Ok(match result {
         Some(value) => Now(value),
         None => Later(Wait::Workspace(index)),

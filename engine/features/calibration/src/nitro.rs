@@ -587,6 +587,11 @@ pub fn import_petab(path: &str) -> Result<Value, String> {
     let imp = hwacha_sbml_import::sbml_to_antimony(&def.sbml)?;
     let rr = hwacha_engine::load(&imp.antimony).map_err(|e| e.message)?;
     let floating = rr.floating_ids();
+    // in PEtab a species with only substance units is its amount; Hwacha's observables read concentrations
+    let (_, info) = hwacha_engine::roadrunner_nitro::sbml::from_sbml(&def.sbml).map_err(|e| e.to_string())?;
+    let amounts: Vec<(regex::Regex, String)> = info.hosu.iter()
+        .map(|s| (regex::Regex::new(&format!(r"\b{s}\b")).unwrap(), format!("({s}*{})", info.comp_of[s]))).collect();
+    let expr = |f: &str| amounts.iter().fold(f.replace('^', "**"), |f, (re, x)| re.replace_all(&f, x.as_str()).into_owned());
     let model: Vec<String> = [floating.clone(), rr.boundary_ids(), rr.global_parameter_ids(), rr.compartment_ids()].concat();
     let (mut bad, mut notes): (Vec<String>, Vec<String>) = (vec![], imp.warnings);
     let par = |id: &str| def.params.iter().find(|p| p.id == id);
@@ -642,7 +647,7 @@ pub fn import_petab(path: &str) -> Result<Value, String> {
             for r in &mine { vals[at(r)] = json!(r.2); sd[at(r)] = json!(r.3); }
             let known = mine.iter().all(|r| r.3.is_some());
             let o = &def.observables[oi];
-            obs.insert(o.id.clone(), json!({"expr": o.formula.replace('^', "**"), "values": vals, "sd": if known { json!(sd) } else { Value::Null }}));
+            obs.insert(o.id.clone(), json!({"expr": expr(&o.formula), "values": vals, "sd": if known { json!(sd) } else { Value::Null }}));
         }
         let mut cmap = Map::new();
         for (target, v) in def.conditions.iter().find(|c| &c.0 == cond).map(|c| c.1.clone()).unwrap_or_default() {

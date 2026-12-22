@@ -897,6 +897,7 @@ impl Workspace for Annotate {
     fn tab_label(&self) -> &str {
         "Annotate"
     }
+    fn can_run(&self) -> bool { false }
     fn wide(&self) -> bool {
         true
     }

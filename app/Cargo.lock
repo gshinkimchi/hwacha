@@ -236,9 +236,9 @@ version = "0.1.0"
 source = "git+https://github.com/sys-bio/PathwayAnnotator?rev=ab6e5bb18d837d2b8f15928da7016e5948bca38a#ab6e5bb18d837d2b8f15928da7016e5948bca38a"
 dependencies = [
  "annot-engine",
- "antimony-rs 0.1.0 (git+https://github.com/sys-bio/PathwayAnnotator?rev=ab6e5bb18d837d2b8f15928da7016e5948bca38a)",
+ "antimony-rs",
  "kpack",
- "sbml-io 0.1.0 (git+https://github.com/sys-bio/PathwayAnnotator?rev=ab6e5bb18d837d2b8f15928da7016e5948bca38a)",
+ "sbml-io",
 ]
 
 [[package]]
@@ -254,22 +254,9 @@ dependencies = [
 [[package]]
 name = "antimony-rs"
 version = "0.1.0"
-source = "git+https://github.com/sys-bio/PathwayDesigner-rs?rev=0732fe1cf0cc591d863986979cf0132136cb69b7#0732fe1cf0cc591d863986979cf0132136cb69b7"
-
-[[package]]
-name = "antimony-rs"
-version = "0.1.0"
-source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09#75a14552dd862ca1f3e46be423375e1efa2cfc09"
+source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=4d1f780910f2444636cab13313a9a47123397f36#4d1f780910f2444636cab13313a9a47123397f36"
 dependencies = [
- "sbml-io 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
-]
-
-[[package]]
-name = "antimony-rs"
-version = "0.1.0"
-source = "git+https://github.com/sys-bio/PathwayAnnotator?rev=ab6e5bb18d837d2b8f15928da7016e5948bca38a#ab6e5bb18d837d2b8f15928da7016e5948bca38a"
-dependencies = [
- "sbml-io 0.1.0 (git+https://github.com/sys-bio/PathwayAnnotator?rev=ab6e5bb18d837d2b8f15928da7016e5948bca38a)",
+ "sbml-io",
 ]
 
 [[package]]
@@ -567,16 +554,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "bifurcata"
 version = "0.1.0"
-source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09#75a14552dd862ca1f3e46be423375e1efa2cfc09"
-dependencies = [
- "faer",
- "serde_json",
-]
-
-[[package]]
-name = "bifurcata"
-version = "0.1.0"
-source = "git+https://github.com/sys-bio/bifurcata-rs?rev=b9bcbb26839b1aec9516f3b3d220efa7a54ed8d0#b9bcbb26839b1aec9516f3b3d220efa7a54ed8d0"
+source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=4d1f780910f2444636cab13313a9a47123397f36#4d1f780910f2444636cab13313a9a47123397f36"
 dependencies = [
  "faer",
  "serde_json",
@@ -3221,7 +3199,7 @@ dependencies = [
 name = "hwacha-bifurcation"
 version = "0.1.0"
 dependencies = [
- "bifurcata 0.1.0 (git+https://github.com/sys-bio/bifurcata-rs?rev=b9bcbb26839b1aec9516f3b3d220efa7a54ed8d0)",
+ "bifurcata",
  "hwacha-engine",
 ]
 
@@ -3229,8 +3207,9 @@ dependencies = [
 name = "hwacha-calibration"
 version = "0.1.0"
 dependencies = [
- "antimony-rs 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "antimony-rs",
  "hwacha-engine",
+ "hwacha-pathway",
  "hwacha-sbml-import",
  "libm",
  "nalgebra",
@@ -3243,8 +3222,9 @@ dependencies = [
 name = "hwacha-engine"
 version = "0.1.0"
 dependencies = [
- "antimony-rs 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "antimony-rs",
  "roadrunner_nitro",
+ "sbml-io",
  "serde",
  "serde_json",
 ]
@@ -3257,7 +3237,7 @@ dependencies = [
  "hwacha-pathway",
  "hwacha-sbml-import",
  "roxmltree",
- "sbml-io 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "sbml-io",
  "serde_json",
  "ureq",
  "zip 2.6.1",
@@ -3281,7 +3261,7 @@ dependencies = [
 name = "hwacha-pathway"
 version = "0.1.0"
 dependencies = [
- "antimony-rs 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "antimony-rs",
  "base64 0.22.1",
  "hwacha-engine",
  "pd-core",
@@ -3295,11 +3275,11 @@ dependencies = [
 name = "hwacha-sbml-import"
 version = "0.1.0"
 dependencies = [
- "antimony-rs 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "antimony-rs",
  "hwacha-engine",
  "hwacha-pathway",
  "roxmltree",
- "sbml-io 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "sbml-io",
  "serde_json",
  "ureq",
 ]
@@ -3310,7 +3290,7 @@ version = "0.1.0"
 dependencies = [
  "hwacha-engine",
  "libm",
- "sbml-io 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "sbml-io",
  "serde_json",
 ]
 
@@ -4744,10 +4724,10 @@ name = "pd-core"
 version = "1.0.0"
 source = "git+https://github.com/sys-bio/PathwayDesigner-rs?rev=0732fe1cf0cc591d863986979cf0132136cb69b7#0732fe1cf0cc591d863986979cf0132136cb69b7"
 dependencies = [
- "antimony-rs 0.1.0 (git+https://github.com/sys-bio/PathwayDesigner-rs?rev=0732fe1cf0cc591d863986979cf0132136cb69b7)",
+ "antimony-rs",
  "harfrust",
  "roxmltree",
- "sbml-io 0.1.0 (git+https://github.com/sys-bio/PathwayDesigner-rs?rev=0732fe1cf0cc591d863986979cf0132136cb69b7)",
+ "sbml-io",
  "serde",
  "serde_json",
  "skrifa 0.44.0",
@@ -5544,10 +5524,10 @@ dependencies = [
 [[package]]
 name = "roadrunner_nitro"
 version = "1.0.0-rc.6"
-source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09#75a14552dd862ca1f3e46be423375e1efa2cfc09"
+source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=4d1f780910f2444636cab13313a9a47123397f36#4d1f780910f2444636cab13313a9a47123397f36"
 dependencies = [
- "antimony-rs 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
- "bifurcata 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "antimony-rs",
+ "bifurcata",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
@@ -5557,7 +5537,7 @@ dependencies = [
  "nalgebra",
  "rayon",
  "roxmltree",
- "sbml-io 0.1.0 (git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09)",
+ "sbml-io",
 ]
 
 [[package]]
@@ -5776,23 +5756,7 @@ dependencies = [
 [[package]]
 name = "sbml-io"
 version = "0.1.0"
-source = "git+https://github.com/sys-bio/PathwayDesigner-rs?rev=0732fe1cf0cc591d863986979cf0132136cb69b7#0732fe1cf0cc591d863986979cf0132136cb69b7"
-dependencies = [
- "roxmltree",
-]
-
-[[package]]
-name = "sbml-io"
-version = "0.1.0"
-source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=75a14552dd862ca1f3e46be423375e1efa2cfc09#75a14552dd862ca1f3e46be423375e1efa2cfc09"
-dependencies = [
- "roxmltree",
-]
-
-[[package]]
-name = "sbml-io"
-version = "0.1.0"
-source = "git+https://github.com/sys-bio/PathwayAnnotator?rev=ab6e5bb18d837d2b8f15928da7016e5948bca38a#ab6e5bb18d837d2b8f15928da7016e5948bca38a"
+source = "git+https://github.com/gshinkimchi/libroadrunner_nitro?rev=4d1f780910f2444636cab13313a9a47123397f36#4d1f780910f2444636cab13313a9a47123397f36"
 dependencies = [
  "roxmltree",
 ]

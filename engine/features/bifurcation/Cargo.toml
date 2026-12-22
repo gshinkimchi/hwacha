@@ -6,4 +6,4 @@ description = "Hwacha bifurcation analysis: bifurcata over a private RoadRunner 
 
 [dependencies]
 hwacha-engine = { path = "../.." }
-bifurcata = { git = "https://github.com/sys-bio/bifurcata-rs", rev = "b9bcbb26839b1aec9516f3b3d220efa7a54ed8d0", default-features = false }
+bifurcata = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36", default-features = false }

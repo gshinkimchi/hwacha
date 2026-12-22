@@ -205,10 +205,12 @@ fn diagnose(t: &[f64], y: &[f64], m: &[f64], alpha: f64, sd: Option<&[f64]>) -> 
     tests.push(("autocorrelation", lb["p"].as_f64().unwrap()));
     let mut chi = None;
     if let Some(sd) = sd {
-        let c: f64 = r.iter().zip(sd).map(|(a, s)| (a / s).powi(2)).sum();
-        chi = Some(c);
-        ev.insert("chi2".into(), json!({"value": c, "dof": n}));
-        tests.push(("noiseLevel", chi2_sf(c, n as f64)));
+        // points without a usable SD leave this test, not the others
+        let z: Vec<f64> = r.iter().zip(sd).filter(|(_, s)| **s > 0.0).map(|(a, s)| (a / s).powi(2)).collect();
+        let (c, dof) = (z.iter().sum::<f64>(), z.len());
+        chi = Some((c, dof));
+        ev.insert("chi2".into(), json!({"value": c, "dof": dof}));
+        tests.push(("noiseLevel", chi2_sf(c, dof as f64)));
     }
     ev.insert("runs".into(), runs.clone());
     ev.insert("ljungBox".into(), lb.clone());
@@ -224,7 +226,7 @@ fn diagnose(t: &[f64], y: &[f64], m: &[f64], alpha: f64, sd: Option<&[f64]>) -> 
     if has("autocorrelation") {
         msgs.push(format!("autocorrelated residuals: lag-1 ACF {:.2}, Ljung-Box p = {}", lb["acf1"].as_f64().unwrap(), g(tests[2].1, 2)));
     }
-    if has("noiseLevel") { msgs.push(format!("residuals larger than the stated SD (chi2 {} on {n} dof)", g(chi.unwrap(), 3))); }
+    if has("noiseLevel") { let (c, dof) = chi.unwrap(); msgs.push(format!("residuals larger than the stated SD (chi2 {} on {dof} dof)", g(c, 3))); }
     (ev, failed, msgs)
 }
 
@@ -283,8 +285,7 @@ pub fn run(ctx: &Ctx, payload: &Value) -> Result<Value, Error> {
     let ids: Vec<&(String, Vec<f64>)> = series.iter().filter(|(k, _)| known.contains(k)).collect();
     if ids.is_empty() { return Ok(rep("error", "None of the data series match a model variable.".into(), findings)); }
     let times = if t[0] == 0.0 { t.clone() } else { std::iter::once(0.0).chain(t.iter().copied()).collect() };
-    let sel: Vec<String> = std::iter::once("time".to_string())
-        .chain(ids.iter().map(|(k, _)| if fl.contains(k) || bd.contains(k) { format!("[{k}]") } else { k.clone() })).collect();
+    let sel = hwacha_engine::selectors(&rr, &std::iter::once("time".to_string()).chain(ids.iter().map(|(k, _)| k.clone())).collect::<Vec<_>>());
     let sim = (|| -> Result<hwacha_engine::Matrix, String> {
         rr.reset_all()?;
         rr.set_selections(&sel)?;
@@ -316,7 +317,7 @@ pub fn run(ctx: &Ctx, payload: &Value) -> Result<Value, Error> {
         let sd: Option<Vec<f64>> = sds.get(k).filter(|v| !v.is_null()).and_then(|v| match v {
             Value::Number(x) => Some(vec![x.as_f64().unwrap(); y.len()]),
             _ => floats(v).ok().filter(|s| s.len() == y.len() || s.len() == 1).map(|s| if s.len() == 1 { vec![s[0]; y.len()] } else { s }),
-        }).map(|s| pick(&s)).filter(|s| s.iter().all(|v| *v > 0.0));
+        }).map(|s| pick(&s)).filter(|s| s.iter().any(|v| *v > 0.0));
         let (mut ev, failed, msgs) = diagnose(&tk, &yk, &mk, alpha, sd.as_deref());
         let hints = waveform_hints(ev["waveform"].as_object().unwrap());
         // Score: smallest test p-value after Bonferroni (1 = indistinguishable from noise, 0 = clearly not).

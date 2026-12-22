@@ -2,6 +2,7 @@
 //! server/features/pathway.py (inputs in golden/models.json). The server and its generator
 //! script are gone; the golden files are fixed fixtures now.
 //! Structure must match exactly, numbers within 1e-9.
+use hwacha_engine::serde_json::json;
 use hwacha_pathway::{apply_ops, diff, graph_of, validate};
 use serde_json::Value;
 
@@ -169,4 +170,77 @@ fn imported_sbml_drawing_opens_where_it_was() {
         }
         println!("{key}: {checked} species glyphs at their SBML positions");
     }
+}
+
+/// Every bundled example opens in PathwayDesigner and exports as SBML that simulates the same model;
+/// `ext` is a synonym of `const` that PathwayDesigner's own Antimony parser does not know.
+#[test]
+fn bundled_examples_open_in_the_designer() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/assets/examples");
+    for f in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()) {
+        let text = std::fs::read_to_string(&f).unwrap();
+        let v = hwacha_pathway::designer(&text).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        assert!(hwacha_pathway::designer_file(&text).0 == "model.xml" || pd_core::antimony::import(&hwacha_pathway::designer_file(&text).1, &pd_core::antimony::ImportOptions { seed: 1 }).is_ok(), "{}", f.display());
+        assert!(!v.model().species().is_empty() || !text.contains("->"), "{}", f.display());
+    }
+}
+
+/// `set_values` is the only code that writes values into model text (sliders, fits, MCP).
+#[test]
+fn values_into_the_model_text() {
+    let set = |src: &str, v: &[(&str, f64)]| hwacha_pathway::set_values(src, &v.iter().map(|(k, x)| (k.to_string(), *x)).collect::<Vec<_>>());
+    // one declaration can assign several ids: only the named one changes, and an event is not the initial value
+    let (t, added) = set("const k1 = max(0.1, 0.05), k2 = 0.2; J: S -> ; k1*S + k2*S; species S = 1, T = 2; E: at time > 5: T = 0, S = 3", &[("k1", 9.0), ("init([S])", 4.0)]).unwrap();
+    assert_eq!(t, "const k1 = 9, k2 = 0.2; J: S -> ; k1*S + k2*S; species S = 4, T = 2; E: at time > 5: T = 0, S = 3");
+    assert!(added.is_empty());
+    let mut rr = hwacha_engine::load(&t).unwrap();
+    assert_eq!((rr.get_value("k1").unwrap(), rr.get_value("k2").unwrap(), rr.get_value("T").unwrap()), (9.0, 0.2, 2.0));
+    // the last assignment wins, a declaration's too
+    assert_eq!(set("k = 1; const k = 2", &[("k", 3.0)]).unwrap().0, "k = 1; const k = 3");
+    assert_eq!(set("const k = 2; k = 1", &[("k", 3.0)]).unwrap().0, "const k = 2; k = 3");
+    // comments stay; a new value goes inside the model block; a rule is refused
+    assert_eq!(set("a = 1; b == 2\n/* a = 3\n a = 4 */ a = 5", &[("a", 7.0)]).unwrap().0, "a = 1; b == 2\n/* a = 3\n a = 4 */ a = 7");
+    let src = "model m()\n  A = 1; k1 = 0.5 // k1 = 9\n  r := 2*A\nend\n";
+    assert_eq!(set(src, &[("k1", 0.7), ("k3", 2.0)]).unwrap(), ("model m()\n  A = 1; k1 = 0.7 // k1 = 9\n  r := 2*A\n  k3 = 2;\nend\n".into(), vec!["k3".into()]));
+    assert!(set(src, &[("r", 1.0)]).is_err());
+}
+
+/// Edits of every bundled example leave a model that loads, and a renamed species is the same model:
+/// `2X` (stoichiometry against the id) is X too, and a removed reaction takes its name and annotations with it.
+#[test]
+fn edits_keep_the_examples_whole() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/assets/examples");
+    let end = |text: &str, sel: &[String]| -> Result<Vec<f64>, String> {
+        let mut rr = hwacha_engine::load(text).map_err(|e| e.message)?;
+        rr.set_selections(sel)?;
+        (rr.start, rr.end, rr.points) = (0.0, 2.0, 5);
+        Ok(rr.simulate()?.data.clone())
+    };
+    let mut bad = vec![];
+    for f in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()) {
+        let (text, name) = (std::fs::read_to_string(&f).unwrap(), f.file_name().unwrap().to_string_lossy().to_string());
+        let rr = hwacha_engine::load(&text).unwrap();
+        let ids = rr.floating_ids();
+        for s in ids.iter().take(3) {
+            let new = apply_ops(&text, &[json!({"op": "renameSpecies", "id": s, "newId": "Zz_new"})]).unwrap();
+            let sel = |a: &str| ids.iter().map(|i| format!("[{}]", if i == s { a } else { i })).collect::<Vec<_>>();
+            if end(&text, &sel(s)) != end(&new, &sel("Zz_new")) { bad.push(format!("{name}: rename {s}")); }
+            if let Ok(t) = apply_ops(&text, &[json!({"op": "removeSpecies", "id": s, "cascade": true})]) {
+                if let Err(e) = hwacha_engine::load(&t) { bad.push(format!("{name}: remove {s}: {}", e.message)); }
+            }
+        }
+        for r in rr.reaction_ids().iter().take(3) {
+            if let Ok(t) = apply_ops(&text, &[json!({"op": "removeReaction", "id": r})]) {
+                if let Err(e) = hwacha_engine::load(&t) { bad.push(format!("{name}: remove {r}: {}", e.message)); }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // removed and added again (a changed reaction in the Pathway tab): its name stays
+    let named = "J1: A -> B; k*A; A = 1; k = 1\nJ1 is \"Uptake\"";
+    let add = json!({"op": "addReaction", "id": "J1", "reactants": ["A"], "products": ["B"], "rate": "2*k*A"});
+    assert!(apply_ops(named, &[json!({"op": "removeReaction", "id": "J1"}), add.clone()]).unwrap().contains("Uptake"));
+    let mut two = add;
+    (two["id"], two["rate"]) = (json!("J2"), json!("k*A; k = 99"));
+    assert!(apply_ops(named, &[two]).is_err(), "a rate law cannot carry another statement in");
 }

@@ -59,6 +59,10 @@ default = ["assistant"]
 assistant = ["dep:hwacha-ai", "dep:latex-rust"]
 
 [[test]]
+name = "ai_tools"
+required-features = ["assistant"]
+
+[[test]]
 name = "ai"
 required-features = ["assistant"]
 
@@ -74,3 +78,11 @@ ehttp = { git = "https://github.com/emilk/ehttp", rev = "d27791ec9b521393a46f17b
 
 [profile.release]
 codegen-units = 4
+
+# One Antimony parser and SBML reader for everything, the engine's: what the engine simulates is what the Pathway tab draws and SBML export reads.
+[patch."https://github.com/sys-bio/PathwayDesigner-rs"]
+antimony-rs = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }
+sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }
+[patch."https://github.com/sys-bio/PathwayAnnotator"]
+antimony-rs = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }
+sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }

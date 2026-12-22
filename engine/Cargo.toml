@@ -8,8 +8,9 @@ description = "Hwacha's in-process engine API: model session, simulations, featu
 name = "hwacha_engine"
 
 [dependencies]
-roadrunner_nitro = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "75a14552dd862ca1f3e46be423375e1efa2cfc09" }
+roadrunner_nitro = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }
 antimony.workspace = true
+sbml-io.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -18,9 +19,14 @@ serde_json = "1"
 members = [".", "features/*"]
 
 [workspace.dependencies]
-antimony = { package = "antimony-rs", git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "75a14552dd862ca1f3e46be423375e1efa2cfc09", features = ["sbml"] }
-sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "75a14552dd862ca1f3e46be423375e1efa2cfc09" }
+antimony = { package = "antimony-rs", git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36", features = ["sbml"] }
+sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# One Antimony parser and SBML reader for everything, the engine's: what the engine simulates is what the Pathway tab draws and SBML export reads.
+[patch."https://github.com/sys-bio/PathwayDesigner-rs"]
+antimony-rs = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }
+sbml-io = { git = "https://github.com/gshinkimchi/libroadrunner_nitro", rev = "4d1f780910f2444636cab13313a9a47123397f36" }

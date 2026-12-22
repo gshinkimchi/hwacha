@@ -514,6 +514,8 @@ impl Workspace for Calibrate {
         self.bridge_next(ctx, progress)
     }
     fn bridge_cancel(&mut self) { self.stop_bridge(); }
+    fn running(&mut self) -> bool { [&mut self.fit, &mut self.stat].into_iter().flatten().any(Job::is_running) }
+    fn stop(&mut self) { for job in [&self.fit, &self.stat].into_iter().flatten() { job.cancel(); } }
     fn name(&self) -> &'static str { "calibration" }
     fn tab_label(&self) -> &str { "Calibrate" }
     /// FMX's layout needs the width: the Model pane narrows, as for Pathway.

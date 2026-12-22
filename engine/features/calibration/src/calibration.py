@@ -885,7 +885,7 @@ if __name__ == "__main__":
           f"evals={{result['nEvals']}} failures={{result['nFailures']}} cond={{result['conditionNumber']}}")
     for p in result["parameters"]:
         print(f"  {{p['id']:>12}} = {{p['estimate']:.6g}}  ci95={{p['ci95']}}  atBound={{p['atBound']}}")
-    print(substitute_antimony(ANTIMONY, {{p["id"]: p["estimate"] for p in result["parameters"]}}))
+    print(substitute_antimony(ANTIMONY, {{**{{p["id"]: p["value"] for p in PROBLEM["parameters"] if not p.get("fit", True) and p.get("value") is not None}}, **{{p["id"]: p["estimate"] for p in result["parameters"]}}}}))
 '''
 
 

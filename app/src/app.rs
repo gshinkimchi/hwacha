@@ -121,6 +121,9 @@ pub struct State {
     pub(crate) run_error: Option<(Task, String)>,
     pub(crate) progress: Option<(u64, u64)>,
     pub(crate) outcome: Option<Outcome>,
+    /// The model texts `outcome` and `steady` came from: a later edit marks them out of date.
+    pub(crate) outcome_src: String,
+    pub(crate) steady_src: String,
     pub(crate) stochastic: Option<(hwacha_engine::TimeCourse, project::RunSettings, String)>,
     continuation: Option<(Task, String)>,
     pub(crate) steady: Option<SteadyState>,
@@ -169,6 +172,25 @@ fn set_split(layout: &mut DockLayout<Tab>, to: f32) -> Option<f32> {
     Some(fraction)
 }
 
+/// The workspace chosen on the toolbar: the one whose output tab is in the dock.
+fn chosen(layout: &DockLayout<Tab>) -> Option<usize> { layout.tabs().iter().find_map(|t| if let Tab::Workspace(i) = t { Some(*i) } else { None }) }
+
+/// Take the chosen workspace's tab out of the dock. Its state and a running job stay with the workspace.
+fn leave_workspace(layout: &mut DockLayout<Tab>) { layout.retain(|t| !matches!(t, Tab::Workspace(_))); }
+
+/// Bring `t` to the front. A workspace's tab is only in the dock while it is chosen, so this also chooses it.
+pub(crate) fn bring(layout: &mut DockLayout<Tab>, t: Tab) {
+    if matches!(t, Tab::Workspace(_)) && !layout.contains(&t) {
+        leave_workspace(layout);
+        layout.activate(&Tab::Plot); // a new tab opens in the group in focus: the output
+        layout.add_tab(t);
+    } else { layout.activate(&t); }
+}
+
+/// The analysis panels, as the toolbar and the View menu name them. Stochastic sits beside Steady, with the other simulations (#30).
+const TASKS: [(Task, &str, &str); 5] = [(Task::TimeCourse, "Time Course", "Time-course simulation panel"), (Task::Steady, "Steady", "Steady-state panel"),
+    (Task::Stochastic, "Stochastic", "Stochastic simulation panel"), (Task::Scan, "Scan", "Parameter scan panel"), (Task::History, "History", "Past runs")];
+
 /// The default Hwacha theme for the given light/dark mode.
 pub fn theme(light: bool) -> Theme {
     theme_for(light, DarkTheme::default(), LightTheme::default())
@@ -214,14 +236,12 @@ impl HwachaApp {
         let store = Store::new(data_dir);
         let settings = store.settings();
         let workspaces = workspaces::registered();
-        // Iridium's columns: control panel (left, beside the dock), Model, output; workspaces output beside Results
-        let mut right = vec![Tab::Plot, Tab::Text, Tab::Plot3d, Tab::Steady];
-        right.extend((0..workspaces.len()).map(Tab::Workspace));
-        let layout = DockLayout::from_node(DockNode::row(0.4, DockNode::tabs([Tab::Model]), DockNode::tabs(right)));
+        // Iridium's columns: control panel (left, beside the dock), Model, output; the chosen workspace adds its output tab
+        let layout = DockLayout::from_node(DockNode::row(0.4, DockNode::tabs([Tab::Model]), DockNode::tabs([Tab::Plot, Tab::Text, Tab::Plot3d, Tab::Steady])));
         let mut st = State {
             bridge: Default::default(), runner: Runner::new(egui), store, settings, project: None, projects: vec![], confirm_delete: None, renaming: None,
             editor: Editor::default(), example_undo_hint: false, examples: project::examples(), task: Task::TimeCourse, info: None, status: ModelStatus::Empty,
-            load_job: None, load_due: None, run_after_load: None, run: None, rerun: None, run_ms: None, run_error: None, progress: None, outcome: None,
+            load_job: None, load_due: None, run_after_load: None, run: None, rerun: None, run_ms: None, run_error: None, progress: None, outcome: None, outcome_src: String::new(), steady_src: String::new(),
             steady: None, stochastic: None, continuation: None, fields: HashMap::new(), var_filter: String::new(), var_group: 1, slider_filter: String::new(),
             add_slider: String::new(), decimals: 4, proposal: None, workspaces, ws_view: None,
             #[cfg(feature = "assistant")]
@@ -232,7 +252,9 @@ impl HwachaApp {
         #[cfg(feature = "assistant")]
         { st.assistant.chats_dir = Some(st.store.chats_dir()); st.assistant.chat_height = st.settings.chat_height; }
         // Open the last project; on the very first launch create the starter project (§3).
-        let last = st.settings.last_project.clone().and_then(|id| st.store.load(&id).ok());
+        // A file that is gone is no error; one that does not read is.
+        let last = st.settings.last_project.clone().filter(|id| st.store.list().iter().any(|l| l.id == *id))
+            .and_then(|id| st.store.load(&id).map_err(|e| st.error("The last project could not be opened", e)).ok());
         match last {
             Some(p) => st.open(p),
             None if st.store.list().is_empty() => match st.store.create("Starter Project", project::STARTER) {
@@ -295,7 +317,7 @@ impl HwachaApp {
     /// Ask the running job to stop, as the Stop button does.
     pub fn stop(&mut self) { self.st.push(Action::Stop); }
     /// Bring a tab to the front (tests, screenshots).
-    pub fn show_tab(&mut self, t: Tab) { self.layout.activate(&t); }
+    pub fn show_tab(&mut self, t: Tab) { bring(&mut self.layout, t); }
     /// Run time varies between machines; snapshots hide it.
     pub fn hide_run_time(&mut self) { self.st.run_ms = None; }
     /// Help > About Hwacha (tests, snapshots).
@@ -328,8 +350,8 @@ impl HwachaApp {
         let st = &mut self.st;
         st.poll(ui.ctx());
         st.shortcuts(ui);
-        // the output tab in front picks the control panel: a workspace's own controls, else the task panel
-        st.ws_view = self.layout.active_tabs().iter().find_map(|t| if let Tab::Workspace(i) = t { Some(*i) } else { None });
+        // the control panel: the chosen workspace's own controls, else the task panel
+        st.ws_view = chosen(&self.layout);
         // a wide workspace (Pathway's diagram) folds the control panel into its tab and takes most of the width
         let wide = st.ws_view.is_some_and(|i| st.workspaces[i].wide());
         // the output gets ~980 px (canvas ~450 beside PathwayDesigner's palette and inspector), the Model pane the rest
@@ -400,6 +422,9 @@ impl HwachaApp {
             if (t == Tab::Steady || st.task == Task::Stochastic || self.layout.active_tabs().contains(&&Tab::Steady))
                 && st.ws_view.is_none() { self.layout.activate(&t); }
         }
+        // a started workspace run shows its output; a run key no button took is spent
+        if ui.data_mut(|d| { d.remove_temp::<bool>(egui::Id::unique(crate::jobs::RUN_KEY)); d.remove_temp::<bool>(egui::Id::unique(crate::jobs::RUN_STARTED)) }).is_some()
+            && let Some(i) = st.ws_view { bring(&mut self.layout, Tab::Workspace(i)); }
         for a in std::mem::take(&mut st.pending) {
             st.act(a, &mut self.layout, ui.ctx());
         }
@@ -521,12 +546,24 @@ impl State {
         self.project = Some(p);
         self.discard_run();
         self.runner.session = Default::default();
-        self.outcome = None;
-        self.steady = None;
-        self.stochastic = None;
+        (self.outcome, self.steady, self.stochastic) = (None, None, None);
         self.fields.clear();
         self.info = None;
         self.model_changed(0.0);
+    }
+
+    /// A result goes to its tab, with the text of the model it came from.
+    fn show_result(&mut self, o: Outcome, model: String) {
+        match o {
+            Outcome::Steady(s) => (self.steady, self.steady_src) = (Some(s), model),
+            o => (self.outcome, self.outcome_src) = (Some(o), model),
+        }
+    }
+
+    /// Another model replaces this one: no tab may show the old one's results.
+    fn clear_results(&mut self) {
+        (self.outcome, self.steady, self.stochastic) = (None, None, None);
+        for w in &mut self.workspaces { w.clear_results(); }
     }
 
     pub(crate) fn save_now(&mut self) -> bool {
@@ -632,6 +669,12 @@ impl State {
         if self.traj.as_ref().is_some_and(|t| t.iter().any(|v| v != "time" && !all.contains(&v))) { self.traj = None; }
         if p.scan.parameter.is_empty() || !set.iter().any(|s| s.0 == p.scan.parameter) {
             p.scan.parameter = set.first().map(|s| s.0.clone()).unwrap_or_default();
+            if let Some((_, _, v)) = set.first() { (p.scan.min, p.scan.max) = range_for(*v); }
+        } else {
+            // a range the user did not change follows the parameter's new value
+            let value = |set: &[(String, String, f64)]| set.iter().find(|s| s.0 == p.scan.parameter).map(|s| range_for(s.2));
+            let old = self.info.as_ref().and_then(|i| value(&sim::settable(i)));
+            if old == Some((p.scan.min, p.scan.max)) && let Some(new) = value(&set) { (p.scan.min, p.scan.max) = new; }
         }
         self.info = Some(info);
     }
@@ -740,12 +783,11 @@ impl State {
     }
 
     fn finished(&mut self, output: RunOutput, Running { task, model, mut settings, .. }: Running) {
-        let p = self.project.as_mut().unwrap();
         let (kind, result) = match output {
             RunOutput::Deterministic(o, continuation) => {
                 settings.continuation = continuation;
                 let entry = (o.kind().into(), Some(o.clone()));
-                match o { Outcome::Steady(s) => self.steady = Some(s), o => self.outcome = Some(o) }
+                self.show_result(o, model.clone());
                 entry
             }
             RunOutput::Stochastic(tc) => {
@@ -755,6 +797,7 @@ impl State {
                 ("Stochastic".into(), None)
             }
         };
+        let p = self.project.as_mut().unwrap();
         p.history.insert(0, project::HistoryEntry { kind, when: project::now(), model, result, settings: Some(settings) });
         p.history.truncate(25);
         self.saved.clear();
@@ -786,7 +829,7 @@ impl State {
         // A file dropped on the window opens as Import File does.
         for f in ui.input(|i| i.raw.dropped_files.clone()) {
             let path = f.path();
-            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| MODEL_EXT.contains(&e)) { self.import_path(path); }
+            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| project::MODEL_EXT.contains(&e)) { self.import_path(path); }
             else { self.error("Failed to import file", format!("{} is not a model file (.ant, .txt, .xml, .sbml)", path.display())); }
         }
     }
@@ -861,8 +904,17 @@ impl State {
                 self.confirm_delete = None;
                 self.refresh_projects();
             }
-            Action::Run => self.start(self.task),
+            Action::Run => match self.ws_view {
+                // its Run button takes the key in the next frame, with the checks a click gets
+                Some(i) => {
+                    bring(layout, Tab::Workspace(i));
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(crate::jobs::RUN_KEY), true));
+                    ctx.request_repaint();
+                }
+                None => self.start(self.task),
+            },
             Action::RunTask(t) => { self.act(Action::SetTask(t), layout, ctx); self.start(t); }
+            Action::Stop if self.ws_view.is_some_and(|i| self.workspaces[i].running()) => self.workspaces[self.ws_view.unwrap()].stop(),
             Action::Stop => {
                 crate::bridge_actions::run_stopped(self);
                 self.rerun = None;
@@ -881,10 +933,13 @@ impl State {
             Action::SetTask(t) => {
                 let switching_plot = t == Task::Stochastic || self.task == Task::Stochastic && matches!(t, Task::TimeCourse | Task::Scan);
                 self.task = t;
-                // from a workspace, a task button brings back a results tab, and with it the task panel
-                if switching_plot || !layout.active_tabs().iter().any(|t| matches!(t, Tab::Plot | Tab::Text | Tab::Plot3d | Tab::Steady)) {
-                    layout.activate(&if t == Task::Steady { Tab::Steady } else { Tab::Plot });
-                }
+                let front = |t: &Tab| layout.active_tabs().contains(&t);
+                let from_workspace = chosen(layout).is_some_and(|i| front(&Tab::Workspace(i)));
+                // its result comes to the front; Text View and 3D show a time course or scan too, and stay
+                let show = if t == Task::Steady { Some(Tab::Steady) }
+                    else if switching_plot || from_workspace || t != Task::History && front(&Tab::Steady) { Some(Tab::Plot) } else { None };
+                leave_workspace(layout);
+                if let Some(tab) = show { layout.activate(&tab); }
             }
             Action::ToggleSliders => { self.settings.show_sliders ^= true; let _ = self.store.save_settings(&self.settings); }
             Action::ToggleTheme => { self.settings.light ^= true; let _ = self.store.save_settings(&self.settings); }
@@ -920,21 +975,22 @@ impl State {
                     self.fields.clear();
                 }
                 self.discard_run();
-                self.editor.replace(h.model);
+                if h.model != self.editor.text { self.clear_results(); }
+                self.editor.replace(h.model.clone());
                 self.model_changed(0.0);
                 self.continuation = continuation;
                 match h.result {
-                    Some(Outcome::Steady(s)) => self.steady = Some(s),
-                    Some(o) => self.outcome = Some(o),
+                    Some(o) => self.show_result(o, h.model),
                     None => self.stochastic = None,
                 }
+                leave_workspace(layout);
                 layout.activate(&if task == Task::Steady { Tab::Steady } else { Tab::Plot });
                 if run_again { self.start(task); }
             }
             Action::About => self.about = true,
             Action::Prefs => self.prefs = true,
             Action::Url(u) => self.runner.egui.open_url(egui::OpenUrl::new_tab(u)),
-            Action::ShowTab(t) => { layout.activate(&t); }
+            Action::ShowTab(t) => bring(layout, t),
             Action::OpenExamples => {
                 let dir = self.store.examples_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -956,8 +1012,9 @@ impl State {
         self.exports.push((job, path));
     }
 
-    /// Python can reproduce the last stochastic run. The other exports use the current model.
-    pub(crate) fn export_model(&self, kind: &str) -> (&str, hwacha_engine::serde_json::Value) {
+    /// Python can reproduce the last stochastic run. The other generated files use the current model with the moved
+    /// sliders' values, as the runs do, so a file repeats what the plot shows. (Antimony is the editor text itself.)
+    pub(crate) fn export_model(&self, kind: &str) -> Result<(String, hwacha_engine::serde_json::Value), String> {
         use hwacha_engine::serde_json::json;
         let p = self.project.as_ref().unwrap();
         if kind == "python" && self.task == Task::Stochastic
@@ -968,12 +1025,13 @@ impl State {
             let selections: Vec<_> = result.column_names.iter().filter(|c| !c.ends_with(" sd")).collect();
             let values: Vec<_> = settings.sliders.iter().filter(|s| s.value != s.model_value)
                 .map(|s| (&s.name, s.value)).collect();
-            return (model, json!({"startTime": time.start, "endTime": time.end, "numberOfPoints": time.points,
+            return Ok((model.clone(), json!({"startTime": time.start, "endTime": time.end, "numberOfPoints": time.points,
                 "selections": selections, "stochastic": {"seed": run.seed, "repeats": result.replicates.unwrap_or(run.repeats),
-                    "fixedGrid": run.fixed_grid}, "values": values}));
+                    "fixedGrid": run.fixed_grid}, "values": values})));
         }
-        (&self.editor.text, json!({"startTime": p.time_course.start, "endTime": p.time_course.end,
-            "numberOfPoints": p.time_course.points, "selections": self.selection(), "integrator": p.time_course.solver}))
+        let model = crate::panels::slider_model_text(p, &self.editor.text)?.unwrap_or_else(|| self.editor.text.clone());
+        Ok((model, json!({"startTime": p.time_course.start, "endTime": p.time_course.end,
+            "numberOfPoints": p.time_course.points, "selections": self.selection(), "integrator": p.time_course.solver})))
     }
 
     /// One export's bytes, made on a worker thread.
@@ -981,8 +1039,11 @@ impl State {
         if kind == "python" && self.task == Task::Stochastic && self.stochastic.is_none() {
             return self.runner.spawn(|_| Err(hwacha_engine::Error::value("Run a stochastic simulation to export its Python script.")));
         }
-        let (src, payload) = self.export_model(kind);
-        let (src, reg) = (src.to_owned(), self.runner.registry.clone());
+        let (src, payload) = match self.export_model(kind) {
+            Ok(m) => m,
+            Err(e) => return self.runner.spawn(move |_| Err(hwacha_engine::Error::value(e))),
+        };
+        let reg = self.runner.registry.clone();
         self.runner.spawn(move |c| {
             c.session().model(Some(&src))?;
             if kind == "omex" { return hwacha_export::omex_bytes(c, &payload); }
@@ -992,7 +1053,7 @@ impl State {
     }
 
     fn import(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Model files", &MODEL_EXT).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Model files", &project::MODEL_EXT).pick_file() else { return };
         self.import_path(&path);
     }
 
@@ -1000,7 +1061,7 @@ impl State {
         let text = match std::fs::read_to_string(path) { Ok(t) => t, Err(e) => return self.error("Failed to import file", e.to_string()) };
         let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("Imported");
         let name = file.split('.').next().unwrap_or(file).to_string();
-        let sbml = path.extension().is_some_and(|e| e == "xml" || e == "sbml");
+        let sbml = project::is_sbml(path);
         self.import_text(&name, text, sbml, true);
     }
 
@@ -1021,12 +1082,13 @@ impl State {
             }
             p.x_axis = x_axis.unwrap_or("time").into();
             p.selection.clear();
+            p.scan.parameter.clear(); // chosen again, with its range, when the model loads
         }
         self.info = None; // the old model's variables no longer apply
         self.fields.clear();
         // nor do its results: no tab may show the previous model's run (#26)
         self.discard_run();
-        (self.outcome, self.steady, self.stochastic) = (None, None, None);
+        self.clear_results();
         self.model_changed(0.0);
         self.example_undo_hint = replaced;
         layout.activate(&Tab::Model);
@@ -1048,6 +1110,11 @@ impl State {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let has = self.project.is_some();
         let running = self.run.is_some();
+        // ⌘↵ and ⌘. act on the panel in use
+        let (can_run, can_stop) = match self.ws_view {
+            Some(i) => { let w = &mut self.workspaces[i]; let busy = w.running(); (w.can_run() && !busy, busy || running) }
+            None => (!running && self.task != Task::History, running),
+        };
         let mut out = vec![];
         let pal = Theme::current(ui.ctx()).palette;
         MenuBar::new("menubar").brand("Hwacha").brand_logo(BrandLogo::Image(egui::ImageSource::Texture((&logo(ui.ctx())).into()))).show(ui, |bar| {
@@ -1075,25 +1142,24 @@ impl State {
                 if ui.add(MenuItem::new("Close Project").enabled(has)).clicked() { out.push(Action::CloseProject); }
             });
             bar.menu_keep_open("View", |ui| {
-                for (t, l) in [(Task::TimeCourse, "Time Course"), (Task::Steady, "Steady State"), (Task::Stochastic, "Stochastic"), (Task::Scan, "Parameter Scan"), (Task::History, "History")] {
-                    if ui.add(MenuItem::new(l).radio(self.task == t).enabled(has)).clicked() { out.push(Action::SetTask(t)); }
+                // the toolbar's analyses, by the same names and with the same one chosen
+                for (t, l, _) in TASKS {
+                    if ui.add(MenuItem::new(l).radio(self.task == t && self.ws_view.is_none()).enabled(has)).clicked() { out.push(Action::SetTask(t)); }
+                }
+                for (i, w) in self.workspaces.iter().enumerate() {
+                    if ui.add(MenuItem::new(w.tab_label()).radio(self.ws_view == Some(i)).enabled(has)).clicked() { out.push(Action::ShowTab(Tab::Workspace(i))); ui.close(); }
                 }
                 ui.separator();
                 if ui.add(MenuItem::new("Sliders").checked(self.settings.show_sliders).enabled(has)).clicked() { out.push(Action::ToggleSliders); }
                 if ui.add(MenuItem::new("Light Theme").checked(self.settings.light)).clicked() { out.push(Action::ToggleTheme); }
-                // every workspace by name, also when the tab strip has scrolled it into its overflow menu
-                ui.separator();
-                for (i, w) in self.workspaces.iter().enumerate() {
-                    if ui.add(MenuItem::new(w.tab_label()).enabled(has)).clicked() { out.push(Action::ShowTab(Tab::Workspace(i))); ui.close(); }
-                }
             });
             bar.menu("Run", |ui| {
                 if ui.add(MenuItem::new("Simulate Time Course").enabled(has && !running)).clicked() { out.push(Action::RunTask(Task::TimeCourse)); }
                 if ui.add(MenuItem::new("Compute Steady State").enabled(has && !running)).clicked() { out.push(Action::RunTask(Task::Steady)); }
                 if ui.add(MenuItem::new("Run Parameter Scan").enabled(has && !running)).clicked() { out.push(Action::RunTask(Task::Scan)); }
                 ui.separator();
-                if ui.add(MenuItem::new("Run Current Panel").shortcut("⌘↵").enabled(has && !running && self.task != Task::History)).clicked() { out.push(Action::Run); }
-                if ui.add(MenuItem::new("Cancel Simulation").shortcut("⌘.").enabled(running)).clicked() { out.push(Action::Stop); }
+                if ui.add(MenuItem::new("Run Current Panel").shortcut("⌘↵").enabled(has && can_run)).clicked() { out.push(Action::Run); }
+                if ui.add(MenuItem::new("Cancel Run").shortcut("⌘.").enabled(has && can_stop)).clicked() { out.push(Action::Stop); }
             });
             bar.menu("Export", |ui| {
                 if ui.add(MenuItem::new("Antimony…").enabled(has)).clicked() { out.push(Action::ExportAnt); }
@@ -1152,10 +1218,12 @@ impl State {
             let img = egui::Image::new(&texture(ui.ctx(), key, png)).fit_to_exact_size(egui::vec2(18.0, 18.0));
             ui.add_enabled(on, egui::Button::image_and_text(img, label).min_size(egui::vec2(0.0, 30.0))).on_hover_text(tip).clicked()
         };
-        ui.horizontal(|ui| {
+        // wrapped: this is the one place to choose an analysis, so every entry stays in reach in a narrow window
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if icon(ui, "tb-new", include_bytes!("../assets/toolbar/new.png"), "New", "New project (⌘N)", true) { self.push(Action::NewProject); }
             if icon(ui, "tb-open", include_bytes!("../assets/toolbar/open.png"), "Open", "Open an Antimony or SBML file (⌘O)", true) { self.push(Action::Import); }
-            if icon(ui, "tb-save", include_bytes!("../assets/toolbar/save.png"), "Save", "Save the model as Antimony (⌘S)", has) { self.push(Action::ExportAnt); }
+            if icon(ui, "tb-save", include_bytes!("../assets/toolbar/save.png"), "Save", "Save the model to an Antimony file (⌘S). The project itself saves on its own.", has) { self.push(Action::ExportAnt); }
             ui.separator();
             // the workspaces too: each puts its controls on the left and brings its output tab to the front
             let ws_button = |app: &mut Self, ui: &mut egui::Ui, i: usize| {
@@ -1164,15 +1232,11 @@ impl State {
                     else { format!("{} panel: settings on the left, output on the right", app.workspaces[i].tab_label()) };
                 if ui.add(if app.ws_view == Some(i) { b } else { b.outline() }).on_hover_text(tip).clicked() { app.push(Action::ShowTab(Tab::Workspace(i))); }
             };
-            // Stochastic sits beside Steady, with the other simulations (#30)
-            for (t, l, tip) in [(Task::TimeCourse, "Time Course", "Time-course simulation panel"), (Task::Steady, "Steady", "Steady-state panel"),
-                              (Task::Stochastic, "Stochastic", "Stochastic simulation panel"),
-                              (Task::Scan, "Scan", "Parameter scan panel"), (Task::History, "History", "Past runs")] {
+            for (t, l, tip) in TASKS {
                 let b = Button::new(l).enabled(has);
                 if ui.add(if self.task == t && self.ws_view.is_none() { b } else { b.outline() }).on_hover_text(tip).clicked() { self.push(Action::SetTask(t)); }
             }
             for i in 0..self.workspaces.len() { ws_button(self, ui, i); }
-            ui.separator();
             // icon only so the toolbar fits 1280 px; the accessible name stays "Preferences"
             let img = egui::Image::new(&texture(ui.ctx(), "tb-prefs", include_bytes!("../assets/toolbar/preferences.png"))).fit_to_exact_size(egui::vec2(18.0, 18.0));
             let r = ui.add(egui::Button::image(img).min_size(egui::vec2(30.0, 30.0))).on_hover_text("Theme, editor font size and example loading");
@@ -1184,6 +1248,7 @@ impl State {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let pal = Theme::current(ui.ctx()).palette;
         ui.horizontal(|ui| {
+            let mut status = None;
             if self.project.is_some() {
                 let mut pick = None;
                 ui.menu_button(RichText::new(format!("Example Models {}", glyphs::CHEVRON_DOWN)).color(pal.text_muted), |ui| {
@@ -1198,15 +1263,17 @@ impl State {
                 });
                 if let Some(i) = pick { self.push(Action::LoadExample(i)); }
                 ui.separator();
+                // a workspace's run goes on while another panel is open: say so here
+                let busy: Vec<String> = self.workspaces.iter_mut().filter_map(|w| w.running().then(|| w.tab_label().to_string())).collect();
                 let (txt, col) = match &self.status {
                     _ if self.run.is_some() => ("Simulating".to_string(), pal.focus),
+                    _ if !busy.is_empty() => (format!("Running {}", busy.join(", ")), pal.focus),
                     ModelStatus::Empty => (String::new(), pal.text_muted),
                     ModelStatus::Loading => ("Model Loading".into(), pal.text_muted),
                     ModelStatus::Loaded => ("Model Loaded".into(), pal.success),
                     ModelStatus::Error(e) => (format!("Model Error: {}", e.lines().next().unwrap_or("")), pal.danger),
                 };
-                let r = ui.add(egui::Label::new(RichText::new(txt).color(col)).truncate());
-                if let ModelStatus::Error(e) = &self.status { r.on_hover_text(e); }
+                status = Some(RichText::new(txt).color(col));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.settings.light { "Dark theme" } else { "Light theme" };
@@ -1219,6 +1286,13 @@ impl State {
                 if let Some(ms) = self.run_ms {
                     ui.separator();
                     ui.label(RichText::new(format!("Last run {}", fmt_ms(ms))).color(pal.text_muted).monospace());
+                }
+                // last, in the room that is left: a long model error ends before the items on the right
+                if let Some(text) = status {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let r = ui.add(egui::Label::new(text).truncate());
+                        if let ModelStatus::Error(e) = &self.status { r.on_hover_text(e); }
+                    });
                 }
             });
         });
@@ -1408,7 +1482,6 @@ impl DockViewer for State {
 }
 
 /// Extensions Import File opens: Antimony text, or SBML (`xml`, `sbml`).
-const MODEL_EXT: [&str; 4] = ["ant", "txt", "xml", "sbml"];
 
 /// The app logo texture, loaded once and kept in egui's memory (menu bar brand, About).
 fn logo(ctx: &egui::Context) -> egui::TextureHandle { texture(ctx, "hwacha-logo", crate::LOGO) }

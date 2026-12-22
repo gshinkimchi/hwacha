@@ -114,3 +114,39 @@ fn double_click_run_keeps_running() {
     let h = run_with(BRUSSELATOR, false, "double", true);
     assert!(h.query_by_label("Stopped").is_none(), "the double-click's second click stopped the run");
 }
+
+/// The run and cancel keys act on the panel in use: in a workspace that is its own Run button, not the time course
+/// behind it, and its output comes to the front.
+#[test]
+fn keys_run_and_cancel_the_workspace() {
+    let mut h = run(BISTABLE, false, "keys");
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Max step").click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("0.0001".into())); // a run long enough to cancel
+    h.run_steps(2);
+    h.get_by_label("Plotting").click();
+    h.run_steps(4);
+    assert!(h.state().shows(hwacha::Tab::Plot));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    steps_until(&mut h, "Stop", |h| h.query_by_label("Stop").is_some());
+    assert!(h.state().shows(hwacha::Tab::Workspace(0)), "the run's output is not in front");
+    assert!(h.query_by_label("Running Bifurcation").is_some(), "the status bar does not say what runs");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Period);
+    steps_until(&mut h, "the cancelled run", |h| h.query_by_label("Stop").is_none());
+    assert!(h.query_all_by_label_contains("Stopped").next().is_some());
+    assert!(h.state().plotted().is_empty(), "a time course ran behind the workspace");
+}
+
+/// A diagram belongs to the model it was made from: it goes when an example or another project replaces that model.
+#[test]
+fn diagram_goes_with_its_model() {
+    let mut h = run(BISTABLE, false, "goes");
+    h.state_mut().load_example("Simple Three Step Pathway");
+    steps_until(&mut h, "the example", |h| h.state().editor_text() != BISTABLE);
+    assert!(h.query_by_label("Export JSON").is_none(), "the example shows the old model's diagram");
+
+    let mut h = run(BISTABLE, false, "goes2");
+    h.get_by_label("New").click();
+    steps_until(&mut h, "the new project", |h| h.state().editor_text() != BISTABLE);
+    assert!(h.query_by_label("Export JSON").is_none(), "the new project shows the old project's diagram");
+}

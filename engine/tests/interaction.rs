@@ -41,3 +41,12 @@ fn acceptance_table() {
     assert!(m.jacobian.contains("left out"), "{}", m.jacobian);
     assert!((m.edges[0].value + 3.0).abs() < 1e-9, "{:?}", m.edges); // d(S1')/dS1 with S2 = T - S1: -(k1 + k2)
 }
+
+/// An event on the orbit changes k; the map at the initial point still uses the model's own k.
+#[test]
+fn orbit_events_do_not_leak_into_the_point() {
+    let m = "J1: S -> ; k*S; k = 1; S = 10; E: at time > 2: k = 5";
+    let r = InteractionRequest { point: hwacha_engine::Point::Initial, orbit: Some((0.0, 5.0, 6)), ..Default::default() };
+    let v = interaction_map(m, &r).unwrap().edges[0].value;
+    assert!((v + 1.0).abs() < 1e-9, "{v}");
+}

@@ -237,6 +237,7 @@ impl BodePanel {
     }
 
     pub(super) fn bridge_stop(&mut self) { self.job = None; }
+    pub(super) fn running(&self) -> bool { self.job.is_some() }
 
     pub(super) fn controls(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         self.poll(ui.ctx().cumulative_frame_nr());
@@ -346,7 +347,6 @@ impl BodePanel {
 
         ui.add_space(6.0);
         let request = settings.request(choices, ctx);
-        let running = self.job.is_some();
         if let Err(message) = &request {
             ui.label(
                 RichText::new(*message)
@@ -354,22 +354,24 @@ impl BodePanel {
                     .color(ctx.theme().palette.text_muted),
             );
         }
-        if ui
-            .add(
+        if self.job.is_some() {
+            if crate::jobs::stop_clicked(&ui.add(Button::new("Stop").accent(Accent::Red).full_width())) {
+                self.job = None;
+            }
+            ui.spinner();
+        } else if crate::jobs::run_clicked(
+            &ui.add(
                 Button::new("Compute")
                     .accent(Accent::Green)
                     .full_width()
-                    .enabled(request.is_ok() && !running),
-            )
-            .clicked()
+                    .enabled(request.is_ok()),
+            ),
+        )
             && let Ok((inputs, request)) = request
         {
             let source = self.source.clone();
             let layout = settings.layout;
             self.start(ctx, source, layout, inputs, request);
-        }
-        if running {
-            ui.spinner();
         }
     }
 

@@ -183,7 +183,8 @@ pub(crate) fn graph_options(ui: &mut egui::Ui, id: &str, p: &mut crate::project:
                                   else { &["General", "Axes", "Grid", "Lines", "Data"] };
             ui.add(SegmentedControl::new(&mut tab, options.iter().copied()).id_salt((id, "graph_options_tabs")));
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt((id, "graph_options", tab)).min_scrolled_height(h).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+            // both ways: a data file's row is as long as its column names, and must not push the plot out of the pane
+            egui::ScrollArea::both().id_salt((id, "graph_options", tab)).min_scrolled_height(h).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
                 let panel = if kind == GraphKind::Bode && tab > 0 { tab + 1 } else { tab };
                 match panel {
                     0 => {
@@ -633,7 +634,9 @@ impl State {
         let p = self.project.as_mut().unwrap();
         let s = &mut p.scan;
         if set.is_empty() { ui.label("The model has nothing to vary."); } else {
+            let before = s.parameter.clone();
             ui.add(Select::new("scanparam", &mut s.parameter).options(set.iter().map(|(n, l, _)| (n.clone(), l.clone()))).label("Varying Parameter").width(ui.available_width()));
+            if s.parameter != before && let Some((_, _, v)) = set.iter().find(|x| x.0 == s.parameter) { (s.min, s.max) = range_for(*v); }
         }
         ui.add(Checkbox::new(&mut s.use_list, "Use number list"));
         if s.use_list {
@@ -695,7 +698,10 @@ impl State {
         if let Some(e) = &err {
             let line = sim::error_line(e);
             let title = match line { Some(l) => format!("Model error on line {l}"), None => "Model error".into() };
-            Callout::new(CalloutTone::Danger).title(title).body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {});
+            // scrolls in half the room above the sliders: the engine's text can be long, and must not cover the editor
+            egui::ScrollArea::vertical().id_salt("model_error").max_height(ui.available_height() * 0.5).show(ui, |ui| {
+                Callout::new(CalloutTone::Danger).title(title).body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {});
+            });
         }
         let line = err.as_deref().and_then(sim::error_line);
         egui::Frame::NONE.fill(pal.input_bg).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
@@ -719,15 +725,6 @@ impl State {
                     for s in &mut p.sliders { s.value = s.model_value; }
                     rerun = true;
                 }
-                if ui.add(Button::new("Copy Slider Values to Model").outline())
-                    .on_hover_text("Append the moved sliders to the model as a commented parameter set").clicked() {
-                    if let Some(text) = slider_model_text(p, &self.editor.text) {
-                        self.editor.replace(text);
-                        reload = true;
-                    } else {
-                        elegance::Toast::new("Sliders unchanged").show(ui.ctx());
-                    }
-                }
                 ui.add(TextInput::new(&mut self.slider_filter).hint("Filter parameters…").desired_width(ui.available_width()).id_salt("sfilter")).accessible_name("Filter sliders");
             });
         });
@@ -738,8 +735,10 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 if !addable.is_empty() {
                     if !addable.iter().any(|a| a.0 == self.add_slider) { self.add_slider = addable[0].0.clone(); }
-                    ui.label(RichText::new("Add a slider for").color(pal.text_muted));
-                    ui.add(Select::new("addslider", &mut self.add_slider).options(addable.iter().map(|(n, l, _)| (n.clone(), l.clone()))).width(180.0))
+                    // a narrow pane keeps the row on one line without the words
+                    let room = ui.available_width();
+                    if room > 400.0 { ui.label(RichText::new("Add a slider for").color(pal.text_muted)); }
+                    ui.add(Select::new("addslider", &mut self.add_slider).options(addable.iter().map(|(n, l, _)| (n.clone(), l.clone()))).width((room - 130.0).clamp(100.0, 180.0)))
                         .accessible_name("Value to add a slider for");
                     let add = ui.add(Button::icon(glyphs::PLUS, "Add slider").outline()).clicked();
                     let all = ui.add(Button::new("Add All").outline()).clicked();
@@ -749,6 +748,15 @@ impl State {
                             p.sliders.push(crate::project::SliderState { name: name.clone(), label: label.clone(), value: *value, min, max, model_value: *value });
                         }
                         if all { self.slider_filter.clear(); }
+                    }
+                }
+                // in this wrapped row, so a narrow pane leaves the filter above room to type in
+                if ui.add(Button::new("Copy Slider Values to Model").outline())
+                    .on_hover_text("Write the values of the moved sliders into the model").clicked() {
+                    match slider_model_text(p, &self.editor.text) {
+                        Ok(Some(text)) => { self.editor.replace(text); reload = true; }
+                        Ok(None) => elegance::Toast::new("Sliders unchanged").show(ui.ctx()),
+                        Err(e) => elegance::Toast::new("Sliders not copied").tone(elegance::BadgeTone::Danger).description(e).show(ui.ctx()),
                     }
                 }
                 // #40: one click instead of an X per slider
@@ -762,10 +770,11 @@ impl State {
         // right of each slider: three 64 px number boxes and two 30 px icon buttons
         let sp = ui.spacing().item_spacing.x;
         let fixed = 3.0 * (64.0 + sp) + 2.0 * (30.0 + sp);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("slider_scroll").show(ui, |ui| {
+        // both ways: a row's boxes do not shrink, and a pane under 350 px would cut them off
+        egui::ScrollArea::both().auto_shrink([false, false]).min_scrolled_height(40.0).id_salt("slider_scroll").show(ui, |ui| {
             if !p.sliders.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.add_space(ui.available_width() - fixed - ui.spacing().item_spacing.x);
+                    ui.add_space((ui.available_width() - fixed - ui.spacing().item_spacing.x).max(48.0));
                     for h in ["Value", "Min", "Max"] { ui.add_sized([64.0, 14.0], egui::Label::new(RichText::new(h).small().color(pal.text_faint))); }
                 });
             }
@@ -783,7 +792,7 @@ impl State {
                         });
                         ui.add_space(8.0);
                     }
-                    let w = (ui.available_width() - fixed - ui.spacing().item_spacing.x).max(60.0);
+                    let w = (ui.available_width() - fixed - ui.spacing().item_spacing.x).max(48.0);
                     let r = ui.add(Slider::new(&mut s.value, s.min..=s.max).show_value(false).desired_width(w)).accessible_name(&s.label);
                     if r.changed() { rerun = true; }
                     if r.committed() && (s.value <= s.min || s.value >= s.max) && s.value != 0.0 { (s.min, s.max) = range_for(s.value); }
@@ -806,7 +815,12 @@ impl State {
         if rerun && self.task != Task::Stochastic { self.start_run(Task::TimeCourse, false, true); }
     }
 
-    /// (x label, series) of the current outcome, as the Plotting tab draws it.
+    /// The time axis carries the unit the model declares.
+    fn x_label(&self, x: String) -> String {
+        match self.info.as_ref().and_then(|i| i.time_unit.as_deref()) { Some(u) if x == "time" => format!("time ({u})"), _ => x }
+    }
+
+    /// (x name, series) of the current outcome, as the Plotting tab draws it.
     pub(crate) fn series(&self) -> (String, Vec<Series>) {
         let Some(t) = self.outcome.as_ref().and_then(Outcome::table) else { return (String::new(), vec![]) };
         let x_name = self.project.as_ref().map(|p| p.x_axis.clone()).unwrap_or_default();
@@ -837,7 +851,24 @@ impl State {
         ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(pal.text_muted)));
     }
 
+    /// Before a first result: the button of the panel in use, or the way to the simulation panel.
+    fn no_result(&self, ui: &mut egui::Ui, what: &str) {
+        let button = match self.task {
+            Task::TimeCourse => "Simulate", Task::Stochastic => "Run stochastic", Task::Scan => "Run Scan",
+            Task::Steady | Task::History => "",
+        };
+        let how = if self.ws_view.is_some() || button.is_empty() { "Open Time Course and press Simulate.".into() } else { format!("Press {button} (⌘↵).") };
+        Self::empty(ui, &format!("No {what} yet. {how}"));
+    }
+
     fn results_header(&mut self, ui: &mut egui::Ui) {
+        // the text of the model the result in view came from
+        let (src, button) = match (&self.stochastic, &self.outcome) {
+            (Some((_, _, model)), _) if self.task == Task::Stochastic => (model, "Run stochastic"),
+            (_, Some(o)) if self.task != Task::Stochastic => (&self.outcome_src, if matches!(o, Outcome::Scan { .. }) { "Run Scan" } else { "Simulate" }),
+            _ => (&self.editor.text, ""),
+        };
+        workspaces::stale_note(ui, self.run.is_none() && *src != self.editor.text, button);
         if self.run.as_ref().is_some_and(|r| r.task == Task::Scan) && let Some((d, t)) = self.progress {
             ui.add(ProgressBar::new(d as f32 / t as f32).text(format!("Scan {d} of {t}")));
         }
@@ -869,7 +900,7 @@ impl State {
         if !kind.is_empty() {
             ui.label(RichText::new(format!("{kind} (ODE)")).strong());
         }
-        if series.is_empty() { return Self::empty(ui, "No plot yet. Press Simulate (⌘↵)."); }
+        if series.is_empty() { return self.no_result(ui, "plot"); }
         ui.horizontal_wrapped(|ui| {
             if ui.add(Button::icon_text(glyphs::FILE_IMAGE, "Export PNG").outline()).clicked() { self.push(Action::ExportPng); }
             if ui.add(Button::icon_text(glyphs::FILE_IMAGE, "Export PDF").outline()).on_hover_text("Vector PDF, for publication").clicked() { self.push(Action::ExportPdf); }
@@ -887,7 +918,7 @@ impl State {
         self.plot_options(ui, "results_plot", &series, scan);
         let y = if kind.starts_with("Steady") { "steady-state value" } else { "value" };
         let top = ui.cursor().min;
-        plot_styled(ui, "results_plot", &x, y, &series, self.project.as_ref());
+        plot_styled(ui, "results_plot", &self.x_label(x), y, &series, self.project.as_ref());
         // the whole widget, axes and their labels included (response.rect is only the data area)
         self.record_plot_rect(egui::Rect::from_min_max(top, ui.min_rect().max));
     }
@@ -909,7 +940,7 @@ impl State {
     }
 
     fn stochastic_plot(&mut self, ui: &mut egui::Ui) {
-        let Some((tc, _, _)) = &self.stochastic else { return Self::empty(ui, "No plot yet. Press Run stochastic (⌘↵).") };
+        let Some((tc, _, _)) = &self.stochastic else { return self.no_result(ui, "plot") };
         let repeats = tc.replicates.unwrap_or(1);
         let suffix = if tc.cancelled == Some(true) { " (stopped early)" } else { "" };
         ui.label(RichText::new(format!("Stochastic, {repeats} repeats, seed {}{suffix}", tc.seed.unwrap_or(0))).strong());
@@ -918,7 +949,7 @@ impl State {
         ui.horizontal(|ui| { workspaces::reset_view_button(ui); graph_options_button(ui, id); });
         self.plot_options(ui, id, &rows, false);
         let top = ui.cursor().min;
-        plot_styled(ui, id, &x, "molecules", &series, self.project.as_ref());
+        plot_styled(ui, id, &self.x_label(x), "molecules", &series, self.project.as_ref());
         self.record_plot_rect(egui::Rect::from_min_max(top, ui.min_rect().max));
     }
 
@@ -942,8 +973,7 @@ impl State {
             (x, series)
         } else { self.series() };
         if series.is_empty() {
-            let message = if stochastic { "No plot yet. Press Run stochastic (⌘↵)." } else { "No plot yet. Press Simulate (⌘↵)." };
-            return Self::empty(ui, message);
+            return self.no_result(ui, "plot");
         }
         let z = if stochastic { "molecules" }
             else if matches!(self.outcome, Some(Outcome::Scan { steady: true, .. })) { "steady-state value" } else { "value" };
@@ -987,8 +1017,7 @@ impl State {
         self.text_python = i == 1;
         if self.text_python { return self.python_view(ui); }
         let Some(t) = self.results_table().map(Cow::into_owned) else {
-            let message = if self.task == Task::Stochastic { "No results yet. Press Run stochastic (⌘↵)." } else { "No results yet. Press Simulate (⌘↵)." };
-            return Self::empty(ui, message);
+            return self.no_result(ui, "results");
         };
         ui.horizontal_wrapped(|ui| {
             if ui.add(Button::icon_text(glyphs::DOWNLOAD, "Download CSV").outline()).clicked() { self.push(Action::ExportCsv); }
@@ -1027,7 +1056,7 @@ impl State {
         if self.task == Task::Stochastic && self.stochastic.is_none() {
             return Self::empty(ui, "Run a stochastic simulation to export its Python script.");
         }
-        let (model, payload) = self.export_model("python");
+        let (model, payload) = match self.export_model("python") { Ok(m) => m, Err(e) => return Self::empty(ui, &e) };
         let key = format!("{model}\n{payload}");
         if self.python.as_ref().is_none_or(|p| p.0 != key) { self.python = Some((key, self.export_job("python"))); }
         let text = match self.python.as_mut().unwrap().1.poll() {
@@ -1052,7 +1081,8 @@ impl State {
     pub(crate) fn steady_tab(&mut self, ui: &mut egui::Ui) {
         if self.run.as_ref().is_some_and(|r| r.task == Task::Steady) { ui.spinner(); }
         if let Some((Task::Steady, e)) = &self.run_error { Callout::new(CalloutTone::Danger).title("Run failed").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {}); }
-        let Some(ss) = self.steady.clone() else { return Self::empty(ui, "No steady state yet. Open Steady and press Compute (⌘↵).") };
+        let Some(ss) = self.steady.clone() else { return Self::empty(ui, if self.task == Task::Steady && self.ws_view.is_none() { "No steady state yet. Press Compute (⌘↵)." } else { "No steady state yet. Open Steady and press Compute." }) };
+        workspaces::stale_note(ui, self.run.is_none() && self.steady_src != self.editor.text, "Compute");
         if let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Steady(&ss)) {
             self.record_plot_rect(r.rect);
             if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
@@ -1068,7 +1098,11 @@ impl State {
                 .on_hover_text("Size of the remaining rates of change at the point found. Near 0: a true steady state. Large: do not trust these tables.");
         });
         let d = self.decimals;
-        let f = |v: f64| if v.is_finite() { format!("{v:.d$}") } else { String::new() };
+        // a concentration of 4e-7 or a slow eigenvalue must not read as 0; in the matrices such values are rounding noise
+        let f = |title: &str, v: f64| {
+            let small = matches!(title, "Concentrations" | "Eigenvalues") && v != 0.0 && v.abs() < 0.5 * 10f64.powi(-(d as i32));
+            if !v.is_finite() { String::new() } else if small { format!("{v:.d$e}") } else { format!("{v:.d$}") }
+        };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let conc = NamedMatrix { rows: ss.concentrations.iter().map(|c| c.name.clone()).collect(), columns: vec!["Value".into()], values: ss.concentrations.iter().map(|c| vec![c.value]).collect() };
             let eig = NamedMatrix { rows: (1..=ss.eigen_values.len()).map(|i| i.to_string()).collect(), columns: vec!["Real".into(), "Imaginary".into()], values: ss.eigen_values.iter().map(|e| vec![e.0, e.1]).collect() };
@@ -1111,7 +1145,7 @@ impl State {
                                 let on = sel.contains(&i);
                                 let mut cell = |t: RichText| ui.add(egui::Label::new(if on { t.background_color(pal.blue.gamma_multiply(0.35)) } else { t }).sense(egui::Sense::click())).clicked();
                                 let mut hit = cell(RichText::new(r).monospace().strong());
-                                for v in row { hit |= cell(RichText::new(f(*v)).monospace()); }
+                                for v in row { hit |= cell(RichText::new(f(title, *v)).monospace()); }
                                 ui.end_row();
                                 if hit {
                                     let k = ui.input(|i| i.modifiers);
@@ -1155,8 +1189,9 @@ fn plot_action(k: &str, copy: CopyFeedback) -> Action {
 }
 
 
-pub(crate) fn slider_model_text(project: &crate::project::Project, antimony: &str) -> Option<String> {
-    let moved: Vec<_> = project.sliders.iter().filter(|s| s.value != s.model_value)
-        .map(|s| format!("// {} = {}", s.label, num(s.value))).collect();
-    (!moved.is_empty()).then(|| format!("{}\n\n// Parameter Set: Unnamed\n{}\n", antimony.trim_end(), moved.join("\n")))
+/// The model as the runs use it: `antimony` with the moved sliders' values. None: no slider is moved.
+pub(crate) fn slider_model_text(project: &crate::project::Project, antimony: &str) -> Result<Option<String>, String> {
+    let moved: Vec<_> = project.sliders.iter().filter(|s| s.value != s.model_value).map(|s| (s.name.clone(), s.value)).collect();
+    if moved.is_empty() { return Ok(None) }
+    hwacha_pathway::set_values(antimony, &moved).map(|(text, _)| Some(text)).map_err(|e| e.to_string())
 }

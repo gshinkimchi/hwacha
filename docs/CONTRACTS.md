@@ -24,7 +24,7 @@ The app and `hwacha mcp` call the engine through named handlers. A handler is a 
 Time-course fields, all optional: `startTime` (0), `endTime` (20), `numberOfPoints` (200), `selections`.
 - `export.antimony` {} → {antimony}
 - `export.sbml` {} → {sbml}, with the current model's Layout and Render.
-- `export.sedml` {time course fields} → {sedml}
+- `export.sedml` {time course fields} → {sedml}. Solver settings that differ from the defaults are written as KiSAO algorithm parameters.
 - `export.omex` {time course fields} → {omex: base64 zip, files:["manifest.xml","model.xml","simulation.sedml"]}.
   `model.xml` carries the same drawing as `export.sbml`.
 - `export.python` {time course fields} → {python}: a `tellurium_nitro` script that reproduces the time course.
@@ -142,10 +142,14 @@ Every `run` returns a Report:
   user asks.
 - `ai.router_test` {router:{provider:"layla"|"jev",key?}} → {ok,provider,ms?,p?,error?}. Fixed request, 10 s limit.
 - `ai.chat` {provider, messages:[{role,content}], context:{antimony?,selection?,calibration?,validation?,pathway?}, apiKey?, model?, baseUrl?, conversationId?, session?, allowEdits?, router?:{enabled,provider,key?,auto}, maxEffort?, loadedSkills?}
-  → progress {router}, {phase}, {delta} → {text, proposals:[{kind:"antimony",content,source?}], provider, skills, session?, cancelled?}
+  → progress {router}, {phase}, {tool}, {delta} → {text, proposals:[{kind:"antimony",content,source?}], provider, skills, session?, cancelled?}
 
 Claude Code and Codex run in a temporary directory with `model.ant`, `CONTEXT.md` and the skills, and are killed on
-cancel. HTTP providers get the model and context in the system prompt. API keys stay in the payload and the request
+cancel. HTTP providers get the model and context in the system prompt, and the
+same Hwacha tools: Hwacha runs `hwacha mcp --safe` in a temporary directory, sends the tool list with the request,
+runs the calls of the reply ({tool} gives each name) and sends the results back, for 40 rounds at most. `read_skill`
+reads the Skill files. When a server or model refuses tools, the turn goes on without them and the reply says so. Max
+Effort stages get no tools; the final answer does. API keys stay in the payload and the request
 header and are never logged or written.
 
 Router: off by default. Auto-load adds up to three skills at probability 0.85 or more; 0.5 or more gives a hint.
@@ -156,7 +160,7 @@ the step number and skill descriptions. A failing router leaves the prompt uncha
 AI output never applies itself. The app shows proposals with a diff and **Apply to model**.
 
 ### Bifurcation (`bifurcation.*`, crate `engine/features/bifurcation`, panel `app/src/workspaces/bifurcation.rs`)
-Equilibrium continuation by bifurcata (https://github.com/sys-bio/bifurcata-rs, pinned rev) over a private RoadRunner. State = independent floating species (concentrations) and rate-rule targets; models with conserved moieties run on the reduced system, full values are rebuilt per point. A model's `[bifurcation]` comment block (bifurcata/websim) supplies defaults for parameter, range, ds, dsMax, maxSteps; request fields override it. Every other setting is bifurcata's default.
+Equilibrium continuation by bifurcata (https://github.com/sys-bio/bifurcata-rs, the copy in the pinned engine repository) over a private RoadRunner. State = independent floating species (concentrations) and rate-rule targets; models with conserved moieties run on the reduced system, full values are rebuilt per point. A model's `[bifurcation]` comment block (bifurcata/websim) supplies defaults for parameter, range, ds, dsMax, maxSteps; request fields override it. Every other setting is bifurcata's default.
 - `bifurcation.setup` `{}` → `{parameters:[{id, value}] (global parameters then boundary species; rule-set ones left out), species:[floating ids], block:{parameter|null, range:[min,max]|null}}` for the setup form.
 - `bifurcation.run` `{parameter, min, max, direction?:"both"|"+"|"-" (both), maxPoints?:int (1000), switch?:bool (false), maxStep?:number (0.1)}`. Starts at the model's steady state at its own value of `parameter`, which must lie in [min, max].
 - progress, one frame per accepted point: `{branch, parentId, points:[Point], special:[Special]}` (only what is new since the last frame of that branch).

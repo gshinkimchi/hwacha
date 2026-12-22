@@ -217,7 +217,7 @@ impl Store {
     /// Bundled examples, then the user's (sorted by name).
     pub fn examples(&self) -> Vec<Example> {
         let mut user: Vec<Example> = std::fs::read_dir(self.examples_dir()).into_iter().flatten().flatten().map(|e| e.path())
-            .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| USER_EXT.contains(&x.to_lowercase().as_str())))
+            .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| MODEL_EXT.contains(&x.to_lowercase().as_str())))
             .filter_map(|p| Some(Example { name: format_name(p.file_name()?.to_str()?), text: "", preset: None, x_axis: None, path: Some(p) }))
             .collect();
         user.sort_by(|a, b| a.name.cmp(&b.name));
@@ -243,14 +243,20 @@ impl Store {
     pub fn list(&self) -> Vec<Listed> {
         let mut v: Vec<Listed> = std::fs::read_dir(self.dir()).into_iter().flatten().flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| self.load(e.path().file_stem()?.to_str()?).ok())
-            .map(|p| Listed { id: p.id, name: p.name, created: p.created, updated: p.updated }).collect();
+            .filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_string())).filter(|id| !id.starts_with('.'))
+            .map(|id| match self.load(&id) {
+                Ok(p) => Listed { id, name: p.name, created: p.created, updated: p.updated },
+                // a damaged file stays in sight: opening it gives the reason
+                Err(_) => Listed { name: format!("Unreadable project {id}"), id, created: 0, updated: 0 },
+            }).collect();
         v.sort_by(|a, b| b.updated.cmp(&a.updated));
         v
     }
     pub fn load(&self, id: &str) -> Result<Project, String> {
-        let b = std::fs::read(self.path(id)).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&b).map_err(|e| e.to_string())
+        if !crate::bridge_actions::valid_project_id(id) { return Err(format!("'{id}' is not a project id.")); }
+        let b = std::fs::read(self.path(id)).map_err(|e| format!("{}: {e}", self.path(id).display()))?;
+        let p: Project = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", self.path(id).display()))?;
+        Ok(Project { id: id.into(), ..p }) // the file name is the id: a copied file is its own project
     }
     pub fn save(&self, p: &Project) -> Result<(), String> {
         let b = serde_json::to_vec(p).map_err(|e| e.to_string())?;
@@ -284,9 +290,10 @@ impl Store {
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)
+    // its own temporary file: the app and `hwacha mcp` may save the same project at once
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
 /// Example: display name, text, time-course preset (start, end, points), x axis; `path` = a user example, read when loaded.
@@ -296,10 +303,13 @@ impl Example {
     pub fn model(&self) -> Result<String, String> {
         let Some(p) = &self.path else { return Ok(self.text.into()) };
         let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if p.extension().is_some_and(|e| e == "xml" || e == "sbml") { hwacha_sbml_import::sbml_to_antimony(&text).map(|i| i.antimony) } else { Ok(text) }
+        if is_sbml(p) { hwacha_sbml_import::sbml_to_antimony(&text).map(|i| i.antimony) } else { Ok(text) }
     }
 }
-const USER_EXT: [&str; 5] = ["ant", "antimony", "txt", "xml", "sbml"];
+/// The model files Hwacha opens.
+pub const MODEL_EXT: [&str; 5] = ["ant", "antimony", "txt", "xml", "sbml"];
+/// Is this file SBML by its name (`.xml`, `.sbml`, any case)? The others are Antimony.
+pub fn is_sbml(p: &Path) -> bool { p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml") || e.eq_ignore_ascii_case("sbml")) }
 
 macro_rules! ex { ($f:literal) => { ($f, include_str!(concat!("../assets/examples/", $f))) } }
 const FILES: &[(&str, &str)] = &[
@@ -381,6 +391,62 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// JSON has no NaN: a run with one (ln(0) at t = 0, the control coefficients of a species at 0) is saved as null.
+    /// The project must still open, with the gaps where they were.
+    #[test]
+    fn project_with_nan_results_opens() {
+        let dir = std::env::temp_dir().join(format!("hwacha-nan-{}", std::process::id()));
+        let s = Store::new(Some(dir.clone()));
+        let mut p = s.create("NaN", STARTER).unwrap();
+        let table = crate::sim::Table { columns: vec!["time".into(), "r".into()], rows: vec![vec![0.0, f64::NEG_INFINITY], vec![1.0, 2.0]] };
+        let mut session = hwacha_engine::Session::default();
+        session.load_model(Some("J: A -> B; k*A; A = 1; k = 1")).unwrap();
+        let steady = session.steady_state(None, &Default::default()).unwrap();
+        assert!(steady.elasticities.values[0][0].is_nan());
+        for o in [crate::sim::Outcome::TimeCourse(table), crate::sim::Outcome::Steady(steady)] {
+            p.history.push(serde_json::from_value(serde_json::json!({"when": 0, "kind": o.kind(), "model": STARTER})).unwrap());
+            p.history.last_mut().unwrap().result = Some(o);
+        }
+        s.save(&p).unwrap();
+        let back = s.load(&p.id).unwrap();
+        let (Some(crate::sim::Outcome::TimeCourse(t)), Some(crate::sim::Outcome::Steady(st))) = (&back.history[0].result, &back.history[1].result) else { panic!() };
+        assert!(t.rows[0][1].is_nan() && t.rows[1] == [1.0, 2.0]);
+        assert!(st.elasticities.values[0][0].is_nan() && st.concentrations.len() == 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The start screen shows every project file: a damaged one is listed (opening it says why), and a copy made in
+    /// Finder is its own project, not a second row for the original.
+    #[test]
+    fn damaged_and_copied_projects_are_listed() {
+        let dir = std::env::temp_dir().join(format!("hwacha-dmg-{}", std::process::id()));
+        let s = Store::new(Some(dir.clone()));
+        let p = s.create("P", STARTER).unwrap();
+        std::fs::copy(s.path(&p.id), s.path("copy")).unwrap();
+        std::fs::write(s.path("bad"), b"{\"id\":").unwrap();
+        s.save_settings(&Settings::default()).unwrap();
+        let mut ids: Vec<_> = s.list().into_iter().map(|l| l.id).collect();
+        ids.sort();
+        assert_eq!(ids, [p.id.as_str(), "bad", "copy"]);
+        assert!(s.load("bad").is_err());
+        assert!(s.load("../settings").is_err(), "only files in projects/ are projects");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The app's autosave and `hwacha mcp` save_project may write one project at the same time.
+    #[test]
+    fn concurrent_saves_leave_a_whole_file() {
+        let dir = std::env::temp_dir().join(format!("hwacha-race-{}", std::process::id()));
+        let s = Store::new(Some(dir.clone()));
+        let p = s.create("P", STARTER).unwrap();
+        std::thread::scope(|t| for n in [10, 400_000] {
+            let (s, mut p) = (s.clone(), p.clone());
+            t.spawn(move || for _ in 0..100 { p.model = "x".repeat(n); s.save(&p).unwrap(); s.load(&p.id).unwrap(); });
+        });
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Workspace blocks sit at the top level under the workspace's name, as "calibration" always has.
     #[test]
     fn workspace_blocks_by_name() {
@@ -417,6 +483,8 @@ mod tests {
         assert_eq!((u.name.as_str(), u.model().unwrap().as_str()), ("My Class Model", "A -> B; k*A; k = 1; A = 1"));
         std::fs::remove_file(&p).unwrap();
         assert_eq!(s.examples().len(), examples().len() + 1);
+        std::fs::write(s.examples_dir().join("UPPER.XML"), r#"<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2"><model id="m"/></sbml>"#).unwrap();
+        assert!(!s.examples().iter().find(|e| e.name == "UPPER").unwrap().model().unwrap().contains("<sbml"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

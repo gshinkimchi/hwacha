@@ -15,6 +15,8 @@ pub struct Validate {
     job: Option<Job>,
     bridge: super::bridge::Reports,
     run_ids: Vec<String>,
+    /// The model text the reports are about.
+    src: String,
     /// (tool, done, total) from the collector, and the running tool's own progress line.
     current: Option<(String, usize, usize)>,
     inner: Option<String>,
@@ -87,6 +89,8 @@ impl Validate {
         let p = json!({"tools": ids, "data": self.data.clone().unwrap_or(Value::Null)});
         (self.current, self.inner, self.stopped, self.error) = (None, None, None, None);
         self.run_ids = ids;
+        // reports on another model text do not sit beside this run's
+        if self.src != ctx.antimony() { self.reports.clear(); self.src = ctx.antimony().to_string(); }
         self.job = Some(ctx.spawn("val.runAll", p));
     }
 
@@ -162,7 +166,7 @@ impl Validate {
                 if let Some(i) = &self.inner { ui.label(RichText::new(i).color(muted)); }
             } else {
                 let label = format!("Run all {n} tool{}", if n == 1 { "" } else { "s" });
-                if ui.add(Button::new(label).accent(Accent::Green).enabled(n > 0)).clicked() {
+                if crate::jobs::run_clicked(&ui.add(Button::new(label).accent(Accent::Green).enabled(n > 0))) {
                     let ids = self.tools.iter().map(|t| s(t, "id").to_string()).collect();
                     self.run(ctx, ids);
                 }
@@ -202,7 +206,7 @@ impl Validate {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn = Button::new("Run").outline().enabled(!running);
-                            if ui.add(btn).on_hover_text(format!("Run {} only", s(t, "name"))).clicked() { run_one = Some(id.clone()); }
+                            if crate::jobs::run_clicked(&ui.add(btn).on_hover_text(format!("Run {} only", s(t, "name")))) { run_one = Some(id.clone()); }
                             if running && (current.as_deref() == Some(&id) || (current.is_none() && self.run_ids.contains(&id))) {
                                 ui.spinner();
                             } else if let Some(r) = self.report(&id) {
@@ -367,6 +371,11 @@ impl Workspace for Validate {
     }
     fn bridge_cancel(&mut self) { if let Some(job) = &self.job { job.cancel(); } }
     fn restore(&mut self, _: Option<&Value>) { self.bridge_cancel(); *self = Self::default(); }
+    fn clear_results(&mut self) {
+        self.bridge_cancel();
+        *self = Self { data: self.data.take(), data_file: self.data_file.take(), data_error: self.data_error.take(), ..Self::default() };
+    }
+    fn running(&mut self) -> bool { self.job.as_mut().is_some_and(Job::is_running) }
     fn name(&self) -> &'static str { "validation" }
     fn tab_label(&self) -> &str { "Validate" }
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
@@ -379,7 +388,10 @@ impl Workspace for Validate {
         self.tool_list(ui, ctx);
         self.data_box(ui);
     }
-    fn output(&mut self, ui: &mut egui::Ui, _ctx: &mut AppCtx) { self.detail_scroll(ui); }
+    fn output(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+        super::stale_note(ui, !self.reports.is_empty() && self.src != ctx.antimony(), "Run all");
+        self.detail_scroll(ui);
+    }
 }
 
 #[cfg(test)]

@@ -54,6 +54,7 @@ fn wait(h: &mut Harness<'_, HwachaApp>, what: &str, done: impl Fn(&Harness<'_, H
 }
 
 fn chat(light: bool, name: &str) {
+    unsafe { std::env::set_var("HWACHA_EXE", env!("CARGO_BIN_EXE_hwacha")) }; // this test executable is no MCP server
     let dir = std::env::temp_dir().join(format!("hwacha-ai-ui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut app = HwachaApp::new(egui::Context::default(), Some(dir));

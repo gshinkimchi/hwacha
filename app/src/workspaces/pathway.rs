@@ -104,6 +104,7 @@ impl Workspace for Pathway {
     fn name(&self) -> &'static str { "pathway" }
     fn tab_label(&self) -> &str { "Pathway" }
     /// PathwayDesigner's palette and inspector take about 470 px; the canvas needs the rest.
+    fn can_run(&self) -> bool { false }
     fn wide(&self) -> bool { true }
 
     /// Apply and Reload: the diagram's edits against the model text, in a bar above the canvas.

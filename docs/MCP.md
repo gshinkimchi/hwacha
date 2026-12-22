@@ -108,7 +108,7 @@ When the window is closed, app tools report “The Hwacha app is not open. Open 
 | `app_screenshot` | Capture the real window as an MCP PNG image block. Set `view` to `window`, `plot` or a dock tab label such as `3D`, `Pathway`, `Bifurcation` or `Steady State`. `app_ui_screenshot` accepts the same arguments. |
 | `app_sim_time_course`, `app_sim_stochastic` | Run and plot with optional `start`, `end` and `points`. Time course also accepts `selections`, and stochastic accepts `repeats` and `seed`. Returns columns, up to 2,000 rows and a downsampled flag. |
 | `app_sim_steady_state`, `app_sim_scan` | Display the steady-state report with a concentration table and matching `rowNames`, or scan `parameter` from `min` to `max` across `count` values. Scan also accepts `log` and `steady`. |
-| `app_sliders_set`, `app_sliders_reset`, `app_sliders_copy_to_model` | Set a `values` map or reset `ids` and rerun. Copy appends changed slider values to the editor as a commented parameter set. |
+| `app_sliders_set`, `app_sliders_reset`, `app_sliders_copy_to_model` | Set a `values` map or reset `ids` and rerun. Copy writes the changed slider values into the model text. |
 | `app_history_list`, `app_history_restore`, `app_history_delete` | List runs, restore a run by `index` with optional `run`, or delete it by `index` with `confirm: true`. |
 | `app_calibrate_import`, `app_calibrate_data` | Import `csv` with optional `name`, or list and edit experiments by `id`. Edit mapping, conditions, excluded rows and missing values. Removing an experiment requires `confirm: true`. |
 | `app_calibrate_parameters`, `app_calibrate_run` | Edit the fitted parameters or reset to suggested values. Run with optional `preset`, `method` and `objective`. |
@@ -124,7 +124,7 @@ When the window is closed, app tools report “The Hwacha app is not open. Open 
 ## Safety
 
 - `--safe` hides the app bridge. Normal app tools can make changes in the open project, including to the editor and saved project list.
-- Headless tools resolve file arguments under `--root`, including symlinks. `save_project` writes to the app’s own project store, which `HWACHA_DATA` can override.
+- Headless tools resolve file arguments under `--root`, including symlinks. `save_project` writes to the app’s own project store, which `HWACHA_DATA` can override. The window uses the same variable.
 - The headless `propose_parameter_update` and `pathway_edit` tools return proposals. Headless file exports write when the call specifies an output using `write`, `path` or `csv`.
 - Tool failures return `isError: true` with the error message. Shell, Scripts tab and assistant handlers are outside this interface.
 

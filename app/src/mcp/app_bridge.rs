@@ -39,12 +39,7 @@ pub(super) fn tools() -> impl Iterator<Item = Tool> {
         }),
         &["id"],
     );
-    let ops = json!({
-        "type": "array", "items": {"type": "object", "required": ["op"], "properties": {
-            "op": choices(&["addSpecies", "removeSpecies", "renameSpecies", "addReaction",
-                "removeReaction", "setRateLaw", "setValue", "annotate", "unannotate", "setLayout"])
-        }}, "description": "Pathway edit operations with their usual pathway_edit fields."
-    });
+    let ops = super::edit_ops();
 
     let entries: &[(&str, &str, Value, &[&str])] = &[
         (

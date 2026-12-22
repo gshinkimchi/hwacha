@@ -42,3 +42,33 @@ fn collector() {
         assert!(["pass", "fail", "inconclusive", "error"].contains(&x["verdict"].as_str().unwrap()), "{x}");
     }
 }
+
+fn call(name: &str, src: &str, p: Value) -> Value {
+    hwacha_validation::handlers().into_iter().find(|h| h.0 == name).unwrap().1(&Ctx::for_source(src).unwrap(), &p).unwrap()
+}
+
+/// A model with rate rules only has no reaction rates, so none that are not finite.
+#[test]
+fn no_reactions_is_not_a_bad_rate() {
+    let r = call("val.structure.run", "p' = 1 - p; p = 0", json!({}));
+    assert_eq!(r["findings"], json!([]), "{r}");
+}
+
+/// One missing SD drops that point from the noise-level test, not the test.
+#[test]
+fn a_missing_sd_keeps_the_noise_test() {
+    let t: Vec<f64> = (0..20).map(f64::from).collect();
+    let y: Vec<f64> = t.iter().map(|t| 10.0 * (-0.1 * t).exp() + if t % 3.0 == 0.0 { 0.1 } else { -0.05 }).collect();
+    let sd: Vec<Value> = (0..20).map(|i| if i == 3 { Value::Null } else { json!(0.001) }).collect();
+    let r = call("val.modelmri.run", "J1: S -> ; k*S; S = 10; k = 0.1", json!({"data": {"time": t, "series": {"S": y}, "sd": {"S": sd}}}));
+    let e = &r["findings"][0]["evidence"];
+    assert!(e["chi2"]["dof"] == 19 && r["findings"][0]["message"].as_str().unwrap().contains("larger than the stated SD"), "{}", r["findings"][0]["message"]);
+}
+
+/// A conserved moiety has a zero eigenvalue; with fast rates its rounding noise passed 1e-12 and gave "stiff, ratio 1e16".
+#[test]
+fn a_conserved_moiety_is_not_stiff() {
+    let m = "J1: A -> B; 1e6*A; J2: B -> C; 1.7e6*B; J3: C -> A; 2.3e6*C; J4: C -> D; 1e6*C; J5: D -> A; 1.7e6*D; A = 10; B = 1; C = 1; D = 0.3";
+    let stiff = |m: &str| call("val.structure.run", m, json!({}))["findings"].to_string().contains("Stiff");
+    assert!(!stiff(m) && stiff(&format!("{m}; J6: X -> ; X; X = 1")));
+}

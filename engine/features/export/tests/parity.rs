@@ -110,7 +110,7 @@ fn python_script_parity() {
         assert!(out.status.success(), "{m}: {}", String::from_utf8_lossy(&out.stderr));
         println!("{m}: script equals Python's ({} bytes), py_compile OK", code.len());
     }
-    use hwacha_export::py_float;
+    use hwacha_engine::py_float;
     assert_eq!([0.0, 5.0, 1e-5, 1e-4, 1e16, 123456789012345.6, -2.5e-7].map(py_float),
                ["0.0", "5.0", "1e-05", "0.0001", "1e+16", "123456789012345.6", "-2.5e-07"]);
 }
@@ -129,6 +129,30 @@ fn python_gillespie_event_times() {
         "r.setSeed(seed)", "r.gillespie(0.0, 2.0)"] {
         assert!(code.contains(line), "{code}");
     }
+}
+
+/// The script repeats what the app shows: a rate of change (Y Axis, "Rate of Changes"), the sliders' values, and
+/// by default the ODE states of a model with rate rules only (Two Tank Model) as `simulate` does.
+#[test]
+fn python_time_course_selections_and_values() {
+    let ctx = Ctx::for_source("J1: A -> B; k*A; A = 1; k = 1").unwrap();
+    let script = |p: Value| call("export.python", &ctx, p).map(|v| v["python"].as_str().unwrap().to_string());
+    let code = script(json!({"selections": ["A", "A'", "J1"], "values": [["k", 3], ["init([A])", 2]]})).unwrap();
+    assert!(code.contains("['time', '[A]', \"[A]'\", 'J1']"), "{code}");
+    assert!(code.contains("r[\"init(k)\"] = 3.0\nr[\"init([A])\"] = 2.0\nr.reset()\nresult = r.simulate("), "{code}");
+    // those lines, run by the engine, give the run made with the sliders at k = 3, A = 2
+    let mut rr = hwacha_engine::load("J1: A -> B; k*A; A = 1; k = 1").unwrap();
+    rr.set_value("init(k)", 3.0).unwrap();
+    rr.set_value("init([A])", 2.0).unwrap();
+    rr.reset().unwrap();
+    rr.set_selections(&["time".to_string(), "[A]".into()]).unwrap();
+    (rr.start, rr.end, rr.points) = (0.0, 1.0, 2);
+    assert!((rr.simulate().unwrap().data[3] - 2.0 * (-3f64).exp()).abs() < 1e-5);
+    assert!(script(json!({"selections": ["nope"]})).unwrap_err().message.contains("nope"));
+    let ctx = Ctx::for_source("h1' = 1 - h1; h1 = 0").unwrap();
+    let code = call("export.python", &ctx, json!({})).unwrap()["python"].as_str().unwrap().to_string();
+    assert!(code.contains("['time', 'h1']"), "{code}");
+    assert_eq!(call("export.sedml", &ctx, json!({})).unwrap()["sedml"].as_str().unwrap().matches("<curve ").count(), 1);
 }
 
 #[test]
@@ -240,4 +264,17 @@ end
     assert_eq!(model, sbml);
     assert!(sbml.contains("meta_ATP") && sbml.contains("CHEBI:15422"));
     assert!(sbml.contains("Example notes") && sbml.contains("Curator"));
+}
+
+/// The SED-ML names the solver settings the user changed, and only those.
+#[test]
+fn sedml_carries_changed_solver_settings() {
+    let ctx = hwacha_engine::Ctx::for_source("J: A -> ; k*A; A = 10; k = 1").unwrap();
+    let sedml = |p| { let f = hwacha_export::handlers().into_iter().find(|h| h.0 == "export.sedml").unwrap().1; f(&ctx, &p).unwrap()["sedml"].as_str().unwrap().to_string() };
+    let mut set = hwacha_engine::serde_json::to_value(hwacha_engine::IntegratorSettings::default()).unwrap();
+    assert!(!sedml(json!({"integrator": set})).contains("algorithmParameter"));
+    set["relativeTolerance"] = json!(1e-9);
+    let text = sedml(json!({"integrator": set}));
+    assert_eq!(text.matches("<algorithmParameter ").count(), 1, "{text}");
+    assert!(text.contains(r#"kisaoID="KISAO:0000209" name="relative_tolerance" value="1e-09""#), "{text}");
 }

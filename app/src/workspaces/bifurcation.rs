@@ -28,6 +28,8 @@ pub struct Bifurcation {
     job: Option<Job>,
     bridge: super::bridge::Reports,
     ran: (String, Vec<String>),
+    /// The model text of that run.
+    src: String,
     branches: Vec<Br>,
     special: Vec<Value>,
     raw: Option<Value>,
@@ -187,6 +189,7 @@ impl Bifurcation {
     fn run(&mut self, ctx: &AppCtx, payload: Value) {
         (self.branches, self.special, self.raw, self.error, self.selected, self.cancelled, self.fit) = (vec![], vec![], None, None, None, false, true);
         self.ran = (self.param.clone(), self.species.clone());
+        self.src = ctx.antimony().to_string();
         self.job = Some(ctx.spawn("bifurcation.run", payload));
     }
 
@@ -240,7 +243,7 @@ impl Bifurcation {
                 } else {
                     let p = self.payload();
                     let why = p.as_ref().err().cloned().or_else(|| self.setup_error.as_ref().map(|_| "The model does not load".into()));
-                    if ui.add(Button::new("Run bifurcation").accent(elegance::Accent::Green).enabled(why.is_none()).disabled_reason(why)).clicked() {
+                    if crate::jobs::run_clicked(&ui.add(Button::new("Run bifurcation").accent(elegance::Accent::Green).enabled(why.is_none()).disabled_reason(why))) {
                         if let Ok(p) = p { self.run(ctx, p) }
                     }
                 }
@@ -265,6 +268,7 @@ impl Bifurcation {
             return;
         }
         if self.raw.is_none() { return; }
+        super::stale_note(ui, self.src != ctx.antimony(), "Run bifurcation");
         if self.cancelled {
             Callout::new(CalloutTone::Warning).title("Stopped").body(format!("Partial result: {pts} points on {} branches. Branches not started are absent.", self.branches.len())).tinted().show(ui, |_| {});
         }
@@ -337,6 +341,7 @@ impl Bifurcation {
             let resp = Plot::new("bif_plot").id(egui::Id::unique("bif_plot"))
                 .allow_scroll(!over_legend).allow_zoom(!over_legend)
                 .x_axis_label(&self.ran.0).y_axis_label(&self.y)
+                .show_axes(!empty).show_grid(!empty) // no numbers without data, and no axis line through the message
                 .label_formatter(|h| {
                     let HoverPosition::NearDataPoint { plot_name, position, .. } = h else { return None };
                     if let Some(s) = special.iter().find(|s| s["p"].as_f64() == Some(position.x) && sy(s) == position.y) {
@@ -429,6 +434,9 @@ impl Workspace for Bifurcation {
         self.bridge.take(progress)
     }
     fn bridge_cancel(&mut self) { if let Some(job) = &self.job { job.cancel(); } }
+    fn restore(&mut self, _: Option<&Value>) { self.bridge_cancel(); *self = Self::default(); }
+    fn clear_results(&mut self) { self.restore(None); }
+    fn running(&mut self) -> bool { self.job.as_mut().is_some_and(Job::is_running) }
     fn name(&self) -> &'static str { "bifurcation" }
     fn tab_label(&self) -> &str { "Bifurcation" }
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {

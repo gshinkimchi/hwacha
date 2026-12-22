@@ -81,8 +81,7 @@ pub fn interaction_map(source: &str, p: &InteractionRequest) -> Result<Interacti
     let mut rr = load(source)?;
     // moiety analysis on, so reduced_jacobian removes the dependent species (refused with events on species)
     let cma = rr.set_conservation_laws(true).is_ok();
-    apply(&mut rr, &p.variable_values, &None)?;
-    rr.reset()?; // init(...) values and moiety totals into the state
+    apply(&mut rr, &p.variable_values, &None, true)?; // init(...) values and moiety totals into the state
     let ids = rr.reduced_jacobian()?.rows;
     let n = ids.len();
     // (positive, negative) counts per entry along the orbit
@@ -98,7 +97,9 @@ pub fn interaction_map(source: &str, p: &InteractionRequest) -> Result<Interacti
             for (s, v) in sel[1..].iter().zip(&r[1..]) { rr.set_value(s, *v)?; }
             count(&rr.reduced_jacobian()?.data, &mut seen);
         }
-        rr.reset()?;
+        // reset() alone keeps the parameters an event changed on the way
+        rr.reset_all()?;
+        apply(&mut rr, &p.variable_values, &None, true)?;
     }
     let point = match p.point {
         Point::SteadyState => { rr.steady_state()?; "steady state".to_string() }

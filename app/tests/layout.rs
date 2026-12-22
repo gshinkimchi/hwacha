@@ -156,7 +156,7 @@ fn screens(light: bool) {
 
 /// Issue #23: Iridium's left-to-right workflow (control panel, model, output) holds for every analysis.
 /// Picking a workspace on the toolbar puts its controls on the left and its output tab in front on the right,
-/// with the Model editor between them; clicking an output tab switches the controls to match.
+/// with the Model editor between them.
 /// Pathway is the exception the issue allows: a diagram editor, its three controls sit in a bar above its canvas.
 /// Calibrate is the second (its spec, approach A): ModelFittingFMX's panels take the output beside a narrow Model pane.
 #[test]
@@ -190,14 +190,36 @@ fn every_workspace_keeps_three_columns() {
         assert!(c.max.x <= m.min.x && m.max.x < o.min.x, "{ws}: controls {c:?}, Model {m:?}, output {o:?} are not left to right");
         assert!(m.min.x > 280.0 && o.min.x - m.min.x >= 320.0, "{ws}: the Model pane is squeezed (Model at {}, output at {})", m.min.x, o.min.x);
     }
-    // an output tab picks its controls too: clicking the Validate tab brings its controls back
-    h.query_all(by().role(Role::Button).label("Validate")).find(|n| tab_y(n.rect())).expect("Validate tab in view").click();
-    h.run_steps(4);
-    assert!(h.query_all_by_label_contains("Run stochastic").next().is_none() && h.query_all_by_label_contains("Run all").next().is_some(), "the Validate tab did not bring its controls");
-    // Plotting brings back the simulation panel last picked from the toolbar
+}
+
+/// The toolbar is the one place to choose an analysis. Every entry is on screen in the smallest window, and a
+/// workspace's name is on screen a second time only as the output tab of the one that is chosen.
+#[test]
+fn each_analysis_is_offered_once() {
+    let mut h = harness("once", false, (960.0, 600.0)); // main.rs's minimum
+    until(&mut h, "start", |h| h.query_by_label("View").is_some());
+    let screen = h.ctx.content_rect();
+    let workspaces = ["Bifurcation", "Calibrate", "Validate", "Pathway", "Analyze", "Annotate"];
+    for l in ["New", "Open", "Save", "Time Course", "Steady", "Stochastic", "Scan", "History", "Preferences"].iter().chain(&workspaces) {
+        let n: Vec<_> = h.query_all(by().role(Role::Button).label(l)).map(|n| n.rect()).collect();
+        assert!(n.len() == 1 && screen.contains_rect(n[0]), "{l}: {n:?} is not one button inside {screen:?}");
+    }
+    let count = |h: &Harness<'_, HwachaApp>, l: &str| h.query_all(by().role(Role::Button).label(l)).count();
+    let pick = |h: &mut Harness<'_, HwachaApp>, l: &str| {
+        h.query_all(by().role(Role::Button).label(l)).min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).unwrap().click();
+        h.run_steps(6);
+    };
+    for ws in workspaces {
+        pick(&mut h, ws);
+        for l in workspaces { assert_eq!(count(&h, l), 1 + (l == ws) as usize, "{l} with {ws} chosen"); }
+    }
+    // a result tab is a look at another result: the analysis stays chosen, with its controls
+    pick(&mut h, "Validate");
     h.state_mut().show_tab(Tab::Plot);
-    h.run_steps(4);
-    assert!(h.query_all_by_label_contains("Run all").next().is_none() && h.query_by_label("Run stochastic").is_some(), "Plotting did not bring back the task panel");
+    h.run_steps(6);
+    assert!(h.state().shows(Tab::Plot) && h.query_all_by_label_contains("Run all").next().is_some());
+    pick(&mut h, "History");
+    assert!(h.state().shows(Tab::Plot) && count(&h, "Validate") == 1 && h.query_all_by_label_contains("Run all").next().is_none());
 }
 
 #[test]

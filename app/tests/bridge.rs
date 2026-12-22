@@ -126,6 +126,24 @@ fn sliders_set_reruns() {
     assert!(!window.harness.state().plotted().is_empty());
 }
 
+/// A moved slider changes the runs, so every generated file carries its value, and Copy writes it into the model itself.
+#[test]
+fn moved_sliders_reach_exports_and_the_model() {
+    let mut window = Window::new("slider-text");
+    window.example("Lorenz Attractor");
+    window.invoke("sliders.set", json!({"values": {"sigma": 11.5}}));
+    for kind in ["python", "sbml"] {
+        let text = window.invoke("export", json!({"kind": kind}));
+        assert!(text["text"].as_str().unwrap().contains("11.5"), "{text}");
+    }
+    // Antimony is the user's own text, as Save writes it
+    assert!(!window.invoke("export", json!({"kind": "antimony"}))["text"].as_str().unwrap().contains("11.5"));
+    assert!(!window.invoke("model.get", json!({}))["antimony"].as_str().unwrap().contains("11.5"));
+    window.invoke("sliders.copyToModel", json!({}));
+    let model = window.invoke("model.get", json!({}));
+    assert!(model["antimony"].as_str().unwrap().lines().any(|l| l.trim_start().starts_with("sigma = 11.5")), "{model}");
+}
+
 #[test]
 fn history_restore() {
     let mut window = Window::new("history");
