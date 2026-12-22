@@ -181,6 +181,25 @@ fn rename(t: &T, m: &HashMap<String, String>) -> T {
     }
 }
 
+/// The model's function definitions: id -> (arguments, body).
+type Functions = HashMap<String, (Vec<String>, T)>;
+/// `t` with every call of a model function replaced by its body.
+fn inline(t: &T, funcs: &Functions) -> T {
+    let T::Op(k, c) = t else { return t.clone() };
+    let c: Vec<T> = c.iter().map(|x| inline(x, funcs)).collect();
+    match k.strip_prefix("fn:").and_then(|f| funcs.get(f)) {
+        Some((args, body)) if args.len() == c.len() => bound(&inline(body, funcs), &args.iter().map(String::as_str).zip(&c).collect()),
+        _ => T::Op(k.clone(), c),
+    }
+}
+fn bound(t: &T, args: &HashMap<&str, &T>) -> T {
+    match t {
+        T::Id(s) => args.get(s.as_str()).map_or_else(|| t.clone(), |x| (*x).clone()),
+        T::N(_) => t.clone(),
+        T::Op(k, c) => T::Op(k.clone(), c.iter().map(|x| bound(x, args)).collect()),
+    }
+}
+
 pub fn canon(t: &T) -> T {
     let T::Op(k, c) = t else { return t.clone() };
     match k.as_str() {
@@ -818,6 +837,7 @@ struct Model {
     species: HashMap<String, (bool, bool)>, // boundary, constant
     params: HashSet<String>,
     comps: HashSet<String>,
+    funcs: Functions,
     rxs: Vec<Rx>,
     values: HashMap<String, f64>,
     rates: HashMap<String, f64>,
@@ -849,6 +869,10 @@ fn snapshot(rr: &mut RoadRunner) -> Result<Model, String> {
         species: m.species.iter().map(|s| (s.id.clone(), (s.boundary_condition == Some(true), s.constant == Some(true)))).collect(),
         params: m.parameters.iter().map(|p| p.id.clone()).collect(),
         comps: m.compartments.iter().map(|c| c.id.clone()).collect(),
+        funcs: m.function_definitions.iter().filter_map(|f| match &f.math {
+            Some(sbml_io::Math::Lambda { args, body }) => Some((f.id.clone(), (args.clone(), parse(&hwacha_engine::roadrunner_nitro::sbml::edit::formula(body)).ok()?))),
+            _ => None,
+        }).collect(),
         rxs, values, rates,
     })
 }
@@ -1284,7 +1308,7 @@ fn check(model: &Model, laws: &[Law], source: &str, behavioural: bool, ctx: &Ctx
             continue;
         }
         let tree = match parse(text) {
-            Ok(t) => t,
+            Ok(t) => inline(&t, &model.funcs),
             Err(e) => {
                 push(&mut c.findings, rid, f3("S016", "info", format!("not checked: the checker cannot read this kinetic law ({e}); the engine can")), None, text);
                 continue;

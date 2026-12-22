@@ -125,3 +125,14 @@ fn law_rule(code: &str, edit: impl Fn(&mut Value)) {
 #[test] fn r012_sampling_non_role() { law_rule("R012", |l| l["sampling"]["X"] = json!({"scale": "log", "range": ["1", "2"], "n": 2})) }
 #[test] fn r013_count_not_a_count() { law_rule("R013", |l| l["applicability"]["reactants"] = json!("one")) }
 #[test] fn r015_fails_own_invariants() { law_rule("R015", |l| l["invariants"][4]["equals"] = json!("Vm/3")) }
+
+/// A rate law written with the model's function definitions, as in most BioModels files, is checked as its body.
+#[test]
+fn functions_are_expanded() {
+    let none = Path::new("/nonexistent");
+    let f = "function half(x, K)\n  x/(K + x)\nend\nfunction rate(V, s, K)\n  V*half(s, K)\nend\nfunction ma(k1, x)\n  k1*x\nend";
+    let plain = |r: &str| codes(r, true, none);
+    assert_eq!(plain(&format!("{f}\nJ1: S -> P; ma(k, S)")), plain("J1: S -> P; k*S"));
+    assert_eq!(plain(&format!("{f}\nJ1: S -> P; rate(Vmax, S, Km)")), plain("J1: S -> P; Vmax*(S/(Km + S))"));
+    assert!(plain(&format!("{f}\nJ1: S -> P; rate(Vmax, P, Km)")).contains(&"S017".to_string()));
+}

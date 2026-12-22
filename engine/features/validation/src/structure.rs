@@ -13,7 +13,7 @@ pub const TOOL: crate::Tool = crate::Tool {
     inputs: &["model"], status: "prototype", ported: true,
     help: &[
         "Stoichiometry: a floating species in no reaction (note), only consumed (note), or only produced (warning). Net stoichiometry, so a catalyst on both sides counts as in no reaction.",
-        "Reachability: starting from species above 0 and boundary species, fire every reaction whose reactants are all present. Species never produced and reactions never fired are warnings. Rate laws and modifiers are ignored.",
+        "Reachability: starting from species above 0 and boundary species, fire every reaction whose reactants are all present; a reaction that can run backwards also fires from its products. Species never produced and reactions never fired are warnings. Rate laws and modifiers are ignored.",
         "Unused parameters: a global parameter that no math in the SBML refers to (note).",
         "Negative values: simulate 0 to 100 (200 points); a species below -1e-8 x max(1, its largest magnitude) at an output point is an error. The only check that can fail the model.",
         "Stiffness: Jacobian eigenvalues at the initial state; a largest to smallest |real part| ratio above 1000 is a warning. Heuristic.",
@@ -22,7 +22,7 @@ pub const TOOL: crate::Tool = crate::Tool {
 };
 
 const LIMITATIONS: [&str; 4] = [
-    "Reachability only follows reactants to products; a reaction gated to zero by a modifier is caught only by the flux check.",
+    "Reachability only follows reactants to products (and back, where the rate can be negative); a reaction gated to zero by a modifier is caught only by the flux check.",
     "Zero-flux and stiffness use the default initial state and one steady state (or the end of a simulation if the solver fails); other states may differ.",
     "Stiffness ratio uses Jacobian eigenvalues at t=0 and is a heuristic.",
     "Parameter use is read from the SBML math; parameters only referenced in comments or plots count as unused.",
@@ -37,18 +37,40 @@ fn simulate(rr: &mut RoadRunner, t_end: f64) -> Result<hwacha_engine::Matrix, St
     rr.simulate().cloned()
 }
 
+/// Which reactions can run backwards: the rate is negative with the reactants gone and every other species present
+/// (boundary species as they are, or gone too).
+fn runs_backwards(rr: &mut RoadRunner, s: &hwacha_engine::Matrix, init: &[f64]) -> Result<Vec<bool>, String> {
+    let sel = hwacha_engine::selectors(rr, &s.rows);
+    let bnd = hwacha_engine::selectors(rr, &rr.boundary_ids());
+    let mut back = vec![false; s.nc];
+    for gone in [false, true] {
+        // a species that a rule sets cannot be set here: it keeps its own value
+        if gone { for b in &bnd { let _ = rr.set_value(b, 0.0); } }
+        for (x, v) in sel.iter().zip(init) { let _ = rr.set_value(x, v.max(1.0)); }
+        for j in 0..s.nc {
+            let reactants: Vec<usize> = (0..s.nr).filter(|&i| s.get(i, j) < 0.0).collect();
+            for &i in &reactants { let _ = rr.set_value(&sel[i], 0.0); }
+            back[j] |= rr.reaction_rates()?[j] < 0.0;
+            for &i in &reactants { let _ = rr.set_value(&sel[i], init[i].max(1.0)); }
+        }
+    }
+    rr.reset_all()?;
+    Ok(back)
+}
+
 fn checks(rr: &mut RoadRunner, out: &mut Vec<Value>, t_end: f64) -> Result<String, String> {
     rr.reset_all()?;
-    let init = rr.floating_concentrations()?;
     let s = rr.stoichiometry_matrix()?;
     let (rows, cols) = (&s.rows, &s.cols);
-    let rated: HashSet<String> = rr.rate_rule_ids().into_iter().collect();
+    let rated: HashSet<String> = rr.rate_rule_ids().into_iter().chain(hwacha_engine::rule_species(rr)).collect();
+    let init = rr.values(&hwacha_engine::selectors(rr, rows))?;
+    let back = runs_backwards(rr, &s, &init)?;
 
     // stoichiometry: floating species that are only consumed, only produced, or in no reaction
     for (i, sid) in rows.iter().enumerate() {
         if rated.contains(sid) { continue; }
-        let prod: Vec<&String> = (0..s.nc).filter(|&j| s.get(i, j) > 0.0).map(|j| &cols[j]).collect();
-        let cons: Vec<&String> = (0..s.nc).filter(|&j| s.get(i, j) < 0.0).map(|j| &cols[j]).collect();
+        let prod: Vec<&String> = (0..s.nc).filter(|&j| s.get(i, j) > 0.0 || (back[j] && s.get(i, j) < 0.0)).map(|j| &cols[j]).collect();
+        let cons: Vec<&String> = (0..s.nc).filter(|&j| s.get(i, j) < 0.0 || (back[j] && s.get(i, j) > 0.0)).map(|j| &cols[j]).collect();
         if prod.is_empty() && cons.is_empty() {
             out.push(finding("info", format!("{sid} takes part in no reaction (net stoichiometry 0); it stays constant."), sp(sid), json!({})));
         } else if prod.is_empty() {
@@ -58,7 +80,7 @@ fn checks(rr: &mut RoadRunner, out: &mut Vec<Value>, t_end: f64) -> Result<Strin
         }
     }
 
-    // reachability: species that start at 0 and no chain of firable reactions can produce
+    // reachability: species that start at 0 and no chain of firable reactions (either way, if it can reverse) can produce
     let mut have: HashSet<&String> = rows.iter().zip(&init).filter(|(_, v)| **v > 0.0).map(|(s, _)| s).collect();
     let boundary = rr.boundary_ids();
     have.extend(boundary.iter());
@@ -67,9 +89,12 @@ fn checks(rr: &mut RoadRunner, out: &mut Vec<Value>, t_end: f64) -> Result<Strin
     while changed {
         changed = false;
         for j in 0..s.nc {
-            if fired.contains(&j) || !(0..s.nr).filter(|&i| s.get(i, j) < 0.0).all(|i| have.contains(&rows[i])) { continue; }
+            if fired.contains(&j) { continue; }
+            let side = |sign: f64| (0..s.nr).filter(|&i| s.get(i, j) * sign > 0.0).map(|i| &rows[i]).collect::<Vec<_>>();
+            if !side(-1.0).iter().all(|x| have.contains(x)) && !(back[j] && side(1.0).iter().all(|x| have.contains(x))) { continue; }
             fired.insert(j);
-            have.extend((0..s.nr).filter(|&i| s.get(i, j) > 0.0).map(|i| &rows[i]));
+            have.extend(side(1.0));
+            if back[j] { have.extend(side(-1.0)); }
             changed = true;
         }
     }

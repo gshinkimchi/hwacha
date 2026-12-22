@@ -55,9 +55,9 @@ pub fn sd_of(base: &str) -> Option<(String, &'static str)> {
     re!(r"(?i)\A(sd|se|sem|std|stdev|stddev|stderr|sigma)[\s_.\-]+(.+)\z").captures(base).map(|m| (split_header(&m[2]).0, sd_word(&m[1].to_lowercase()).unwrap()))
 }
 
-/// 'S1_rep2' / 'S1 replicate 2' / 'S1_r2' -> ('S1', 2).
+/// 'S1_rep2' / 'S1 replicate 2' / 'S1_r2' -> ('S1', 2). A bare r needs a separator: EGFR1 is a name.
 pub fn replicate_of(base: &str) -> Option<(String, i64)> {
-    re!(r"(?i)\A(.+?)[\s_.\-]*(?:replicate|rep|r)[\s_.\-]*(\d+)\z").captures(base).map(|m| (m[1].to_string(), m[2].parse().unwrap_or(0)))
+    re!(r"(?i)\A(.+?)(?:[\s_.\-]*(?:replicate|rep)|[\s_.\-]+r)[\s_.\-]*(\d+)\z").captures(base).map(|m| (m[1].to_string(), m[2].parse().unwrap_or(0)))
 }
 
 fn arbitrary(s: &str) -> bool { re!(r"(?i)(fluor|gfp|rfp|yfp|mcherry|\ba\.?u\.?\b|rfu|relative|fold|expression|normali[sz]ed|intensity|od\d*)").is_match(s) }
@@ -92,6 +92,7 @@ fn value_cell(v: &Value, decimal_comma: bool) -> (Cell, bool) {
         return (Cell::Num(s.replace('.', "").replace(',', ".").parse().unwrap()), true);
     }
     if let Ok(Some((f, Some(_)))) = cell(&s) { return (Cell::Num(f), false); }
+    if let (true, Ok(Some((f, Some(_))))) = (decimal_comma, cell(&s.replace(',', "."))) { return (Cell::Num(f), true); }
     (Cell::Str(s), false)
 }
 
@@ -149,19 +150,26 @@ fn read_delimited(text: &str, fmt: Option<&str>, notes: &mut Vec<String>) -> (Ve
     let nc = lines.iter().filter(|l| l.trim_start().starts_with('#')).count();
     if nc > 0 { notes.push(format!("Skipped {nc} comment line(s) starting with '#'.")); }
     let body = lines.iter().filter(|l| !l.trim_start().starts_with('#')).copied().collect::<Vec<_>>().join("\n");
-    let sample: Vec<&str> = splitlines(&body).into_iter().filter(|l| !l.trim().is_empty()).take(20).collect();
-    let delim = if fmt == Some("tsv") { '\t' } else if fmt == Some("csv") && !sample.iter().any(|l| l.contains(';')) { ',' } else {
-        let counts = ['\t', ';', ','].map(|d| (d, sample.iter().map(|l| l.matches(d).count()).sum::<usize>()));
-        counts.iter().fold(None::<(char, usize)>, |b, &(d, n)| match b { Some((_, m)) if m >= n => b, _ => Some((d, n)) }).filter(|b| b.1 > 0).map_or(',', |b| b.0)
+    // Excel's first line `sep=;` names the delimiter; it is not a row
+    let sep = re!(r#"(?i)\A\s*"?sep=([;,\t])"?[^\n]*(?:\n|\z)"#).captures(&body).map(|m| (m[1].chars().next().unwrap(), m[0].len()));
+    let body = &body[sep.map_or(0, |s| s.1)..];
+    // the delimiter is in every line, a decimal comma only in some: count lines, not characters, and skip quoted text
+    let sample: Vec<String> = splitlines(body).into_iter().filter(|l| !l.trim().is_empty()).take(20)
+        .map(|l| l.split('"').step_by(2).collect()).collect();
+    let lines_with = |d: char| sample.iter().filter(|l| l.contains(d)).count();
+    let delim = match sep {
+        Some((d, _)) => d,
+        None if fmt == Some("tsv") && lines_with('\t') > 0 => '\t',
+        None => ['\t', ';'].into_iter().filter(|&d| lines_with(d) > 0 && lines_with(d) >= lines_with(',')).max_by_key(|&d| (lines_with(d), d == '\t')).unwrap_or(','),
     };
     notes.push(format!("Delimiter: {}.", match delim { '\t' => "tab", ';' => "semicolon", _ => "comma" }));
-    (csv_rows(&body, delim).into_iter().map(|r| r.into_iter().map(Value::String).collect()).collect(), delim != ',')
+    (csv_rows(body, delim).into_iter().map(|r| r.into_iter().map(Value::String).collect()).collect(), delim != ',')
 }
 
 fn read_json(text: &str, notes: &mut Vec<String>) -> Result<Vec<Vec<Value>>, Error> {
     let mut d: Value = hwacha_engine::serde_json::from_str(text)?;
     if let (Some(c), Some(r)) = (d.get("columns").and_then(Value::as_array), d.get("rows").and_then(Value::as_array)) {
-        let rows = r.iter().map(|r| match r { Value::Array(a) => a.clone(), Value::Object(o) => o.keys().map(|k| json!(k)).collect(), _ => vec![r.clone()] });
+        let rows = r.iter().map(|r| match r { Value::Array(a) => a.clone(), Value::Object(o) => c.iter().map(|k| k.as_str().and_then(|k| o.get(k)).cloned().unwrap_or(Value::Null)).collect(), _ => vec![r.clone()] });
         return Ok(std::iter::once(c.clone()).chain(rows).collect());
     }
     if d.is_object() {
@@ -345,7 +353,8 @@ pub fn parse_data(_: &Ctx, payload: &Value) -> Result<Value, Error> {
         }
     }
     // raw text of every body cell, and each unreadable cell in a column that also holds numbers
-    let cells: Vec<Vec<String>> = body.iter().map(|r| r.iter().map(|v| match v { Value::Null => String::new(), Value::String(s) => s.clone(), o => py_str(o) }).collect()).collect();
+    let cells: Vec<Vec<String>> = body.iter().map(|r| r.iter().map(|v| match v { Value::Null => String::new(), Value::String(s) if decimal_comma && matches!(cell(&s.replace(',', ".")), Ok(Some((_, Some(_))))) => s.replace(',', "."), // `10,5 ± 0,3`: its reader keeps the error
+        Value::String(s) => s.clone(), o => py_str(o) }).collect()).collect();
     let mut errors: Vec<Value> = vec![];
     let has_num: Vec<bool> = (0..width).map(|j| rows.iter().any(|r| matches!(r[j], Cell::Num(_)))).collect();
     for (i, r) in rows.iter().enumerate() {
@@ -422,7 +431,7 @@ pub fn map_one(col: &str, targets: &[(String, &'static str)], role: Option<&str>
         base = b;
         suffix = format!(" ({} column)", if k == "se" { "standard error" } else { "standard deviation" });
     }
-    if let Some((b, r)) = replicate_of(&base) { base = split_header(&b).0; suffix += &format!(" (replicate {r})"); }
+    if let Some((b, r)) = replicate_of(&base).filter(|_| kind(&base).is_none()) { base = split_header(&b).0; suffix += &format!(" (replicate {r})"); }
     let arb = if arbitrary(col) { " Looks like arbitrary units: define an observable with scale/offset." } else { "" };
     let hit = |t: &str, conf: f64, why: &str| {
         let c: f64 = format!("{:.3}", conf * if arb.is_empty() { 1.0 } else { 0.6 }).parse().unwrap();

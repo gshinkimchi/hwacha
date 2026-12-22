@@ -172,6 +172,25 @@ fn imported_sbml_drawing_opens_where_it_was() {
     }
 }
 
+/// New lines go into the main model, not into a function definition; units stay and do not stop the export.
+#[test]
+fn edits_on_awkward_antimony() {
+    let ops = [serde_json::json!({"op": "addSpecies", "id": "X", "initial": 2.5}), serde_json::json!({"op": "setValue", "id": "k1", "value": 0.25})];
+    let f = "function f(x, y)\n  x*y\nend\n";
+    let body = "J1: S1 -> S2; f(k1, S1)\nS1 = 10\nk1 = 0.1 per_s\nunit per_s = 1/second\n";
+    for src in [format!("{f}{body}"), format!("model m()\n{body}end // m\n{f}")] {
+        let new = apply_ops(&src, &ops).unwrap();
+        let mut rr = hwacha_engine::load(&new).unwrap_or_else(|e| panic!("{e}\n{new}"));
+        assert_eq!((rr.get_value("[X]").unwrap(), rr.get_value("k1").unwrap()), (2.5, 0.25), "{new}");
+        assert!(new.contains("k1 = 0.25 per_s"), "{new}");
+        let sbml = hwacha_pathway::export_sbml(&hwacha_pathway::antimony_to_sbml(&new).unwrap(), &new).unwrap();
+        assert!(sbml.contains("speciesGlyph"));
+    }
+    let one = "model m() J1: 2 S1 => S2; k1*S1; S1 = 10; k1 = 0.1; end";
+    let new = apply_ops(one, &[serde_json::json!({"op": "setRateLaw", "id": "J1", "rate": "2*k1*S1"})]).unwrap();
+    assert_eq!(new, "model m() J1: 2 S1 => S2; 2*k1*S1; S1 = 10; k1 = 0.1; end");
+}
+
 /// Every bundled example opens in PathwayDesigner and exports as SBML that simulates the same model;
 /// `ext` is a synonym of `const` that PathwayDesigner's own Antimony parser does not know.
 #[test]
