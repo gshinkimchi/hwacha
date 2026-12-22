@@ -1026,6 +1026,26 @@ mod tests {
         assert_eq!(parts("![](file:///tmp/a.png)"), vec![Part::Image(String::new(), "/tmp/a.png".into())]);
     }
 
+    /// A CLI session is continued only when it saw the whole chat: another provider's turn or a failed one ends it.
+    #[test]
+    fn cli_session_ends_with_another_turn() {
+        let runner = crate::jobs::Runner::new(egui::Context::default());
+        let (theme, mut proposal) = (elegance::Theme::slate(), None);
+        let ctx = AppCtx { antimony: "", theme: &theme, proposal: &mut proposal, runner: &runner, time_course: Default::default(), model_info: None, graph: None,
+            graph_settings: None, edit_model: false, model_edit: None, editor_history: (false, false), export_sbml: false };
+        let mut a = Assistant { providers: Some(json!({})), provider: "claude-cli".into(), ..Default::default() };
+        let mut turn = |r: Result<Value, hwacha_engine::Error>| {
+            a.messages.push(Msg::default());
+            a.chat = Some(runner.spawn(move |_| r));
+            while a.chat.is_some() { a.poll(&ctx); }
+            a.session.as_ref().map(|s| s.1.clone())
+        };
+        assert_eq!(turn(Ok(json!({"text": "a", "provider": "claude-cli", "session": "s1"}))).as_deref(), Some("s1"));
+        assert_eq!(turn(Ok(json!({"text": "b", "provider": "anthropic-key"}))), None);
+        assert_eq!(turn(Ok(json!({"text": "c", "provider": "claude-cli", "session": "s2"}))).as_deref(), Some("s2"));
+        assert_eq!(turn(Err(hwacha_engine::Error::runtime("no conversation s2"))), None);
+    }
+
     /// A reply with a figure and formulas shows them as images (found by alt text), not as raw marks.
     #[test]
     fn reply_shows_image_and_math() {

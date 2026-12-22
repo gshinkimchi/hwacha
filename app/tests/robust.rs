@@ -13,7 +13,7 @@ fn dir(tag: &str) -> PathBuf {
     d
 }
 fn open(d: &Path) -> App {
-    let mut h = Harness::builder().with_size(egui::vec2(1360.0, 860.0)).with_pixels_per_point(1.0)
+    let mut h = Harness::builder().with_size(egui::vec2(1360.0, 860.0)).with_pixels_per_point(1.0).with_step_dt(1.0 / 60.0)
         .build_ui_state(|ui, app: &mut HwachaApp| app.show(ui), HwachaApp::new(egui::Context::default(), Some(d.join("unused"))));
     *h.state_mut() = HwachaApp::new(h.ctx.clone(), Some(d.to_path_buf()));
     settle(&mut h);
@@ -106,6 +106,7 @@ fn imports_files_as_other_programs_write_them() {
 #[test]
 fn typing_after_undo_is_undone_alone() {
     let mut h = open(&dir("undo"));
+    h.run_steps(70); // past the first second, which counts as one typing burst
     let start = h.state().editor_text().to_string();
     h.get_by_label("Antimony model").focus();
     h.step();
