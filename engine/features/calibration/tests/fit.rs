@@ -182,6 +182,11 @@ fn antimony_substitution() {
     let s = substitute_antimony("model m()\n  x := k3*2; // k3 = 9\n  k3 = 1;\nend", &[("k3".into(), 2.5), ("k9".into(), 1.0)]);
     assert!(s.contains("k3 = 2.5;") && s.contains("// k3 = 9") && s.contains("x := k3*2") && s.contains("k9 = 1;") && s.trim_end().ends_with("end"), "{s}");
     assert_eq!(substitute_antimony("a = 1; b == 2\n/* a = 3\n a = 4 */ a = 5", &[("a".into(), 7.0)]), "a = 7; b == 2\n/* a = 3\n a = 4 */ a = 7");
+    let k = |v: f64| [("k".to_string(), v)];
+    // a list keeps its other values, a value keeps its unit, and new lines stay out of function definitions
+    assert_eq!(substitute_antimony("species k = 1, B = 2; /* c */ k = 3 mM;", &k(7.0)), "species k = 7, B = 2; /* c */ k = 7 mM;");
+    assert_eq!(substitute_antimony("function f(x)\n  x\nend\na = f(2)", &k(7.0)), "function f(x)\n  x\nend\na = f(2)\nk = 7;  // fitted");
+    assert_eq!(substitute_antimony("model m()\n  a = 1\nend // m", &k(7.0)), "model m()\n  a = 1\n  k = 7;  // fitted\nend // m");
 }
 
 #[test]
@@ -812,4 +817,25 @@ fn condition_parameter_is_estimated() {
     unused["experiments"][1]["conditions"]["init([S1])"] = json!(6.0);
     let (errors, _) = validate_problem(&unused, &mut rr);
     assert!(errors.contains(&"parameter 'b_S1' is not in the model".to_string()), "{errors:?}");
+}
+
+#[test]
+fn data_files_from_spreadsheets() {
+    use hwacha_calibration::data::parse_data;
+    let ctx = Ctx::for_source("J: EGF -> EGFR1; k*EGF; k = 1; S = 2; EGF = 1; EGFR1 = 0").unwrap();
+    let rows = |text: &str| { let r = parse_data(&ctx, &json!({"text": text, "filename": "d.csv"})).unwrap(); (r["columns"].clone(), r["rows"].clone(), r["timeColumn"].clone()) };
+    let want = (json!(["time", "S1"]), json!([[0.0, 10.5], [1.0, 7.25]]), json!("time"));
+    assert_eq!(rows("time\tS1\n0\t10.5\n1\t7.25\n"), want, "tabs in a .csv file");
+    assert_eq!(rows("time\tS1\n0\t10,5\n1\t7,25\n"), want, "tabs and decimal commas");
+    assert_eq!(rows("time;S1\n0,0;10,5\n1,0;7,25\n"), want, "more decimal commas than semicolons");
+    assert_eq!(rows("time;S1\n0;10,5 ± 0,3\n1;7,25 ± 0,2\n"), want, "errors with decimal commas");
+    assert_eq!(rows("sep=;\r\ntime;S1\r\n0;10,5\r\n1;7,25\r\n"), want, "Excel's sep line");
+    assert_eq!(rows("time,\"S1\"\n0,10.5\n1,7.25\n"), want);
+    assert_eq!(rows("time,\"S1; total\"\n0,1\n").0, json!(["time", "S1; total"]));
+    assert_eq!(rows("S,time\n3,0\n4,1\n").2, "time", "S is a species when there is a time column");
+    let r = parse_data(&ctx, &json!({"text": r#"{"columns": ["time", "S1"], "rows": [{"S1": 10.5, "time": 0}, {"time": 1, "S1": 7.25}]}"#})).unwrap();
+    assert_eq!(r["rows"], want.1);
+    let map = handlers().into_iter().find(|h| h.0 == "calib.suggestMapping").unwrap().1;
+    let m = map(&ctx, &json!({"columns": ["EGFR1 (nM)", "EGF_r2", "EGF rep1"]})).unwrap();
+    assert_eq!(m["mappings"].as_array().unwrap().iter().map(|m| m["target"].as_str().unwrap()).collect::<Vec<_>>(), ["EGFR1", "EGF", "EGF"]);
 }

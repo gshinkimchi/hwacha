@@ -531,46 +531,32 @@ pub fn run_fit(problem: &Value, source: &str, rr: RoadRunner, ctx: Option<&Ctx>)
 /// Replace top-level `id = value` assignments (not `:=` rules, not inside comments) with new values;
 /// append missing ones before the final `end` (or at the end of a flat model).
 pub fn substitute_antimony(src: &str, values: &[(String, f64)]) -> String {
-    let comment = regex::Regex::new(r"//|#|/\*").unwrap();
-    let end = regex::Regex::new(r"\A\s*end\s*\z").unwrap();
-    let res: Vec<(regex::Regex, &String, f64)> = values.iter().map(|(k, v)| (regex::Regex::new(&format!(
-        r"\A(\s*(?:(?:const|var|species|compartment|formula|substanceOnly)\s+)*){}(\s*=)(.*)\z", regex::escape(k))).unwrap(), k, *v)).collect();
-    let mut done = vec![];
-    let (mut out, mut in_block) = (vec![], false);
-    for line in src.split('\n') {
-        let (mut prefix, mut code, mut cmt) = ("", line, "");
-        if in_block {
-            let Some(i) = line.find("*/") else { out.push(line.to_string()); continue };
-            (prefix, code) = line.split_at(i + 2);
-            in_block = false;
-        }
-        if let Some(m) = comment.find(code) {
-            (code, cmt) = code.split_at(m.start());
-            if m.as_str() == "/*" && !cmt.contains("*/") { in_block = true; }
-        }
-        let stmts: Vec<String> = code.split(';').map(|s| {
-            let mut s = s.to_string();
-            for (re, k, v) in &res {
-                if let Some(c) = re.captures(&s.clone()) {
-                    let rest = &c[3];
-                    if rest.starts_with('=') { continue; } // `==`
-                    let tail = &rest[rest.trim_end().len()..];
-                    s = format!("{}{k}{} {}{tail}", &c[1], &c[2], fmt_g(*v, 10));
-                    if !done.contains(*k) { done.push((*k).clone()); }
-                }
-            }
-            s
+    use hwacha_engine::text::{main_end, mask, with_unit};
+    let (mut out, mut add) = (src.to_string(), vec![]);
+    for (k, v) in values {
+        let re = regex::Regex::new(&format!(
+            r"(?m)(?:^|;)\s*(?:(?:const|var|species|compartment|formula|substanceOnly)\s+)*{}\s*=([^=;\n][^;\n]*)", regex::escape(k))).unwrap();
+        let v = fmt_g(*v, 10);
+        let code = mask(&out);
+        let hits: Vec<(usize, usize)> = re.captures_iter(&code).map(|c| {
+            let m = c.get(1).unwrap();
+            let mut depth = 0; // `species A = 1, B = 2`: the value ends at the comma
+            let len = m.as_str().find(|c| { depth += (c == '(') as i32 - (c == ')') as i32; c == ',' && depth == 0 }).unwrap_or(m.len());
+            (m.start(), m.start() + code[m.start()..][..len].trim_end().len())
         }).collect();
-        out.push(format!("{prefix}{}{cmt}", stmts.join(";")));
+        if hits.is_empty() { add.push(format!("{k} = {v};  // fitted")) }
+        for (s, e) in hits.into_iter().rev() { out.replace_range(s..e, &format!(" {}", with_unit(&out[s..e], &v))) }
     }
-    let add: Vec<String> = values.iter().filter(|(k, _)| !done.contains(k)).map(|(k, v)| format!("  {k} = {};  // fitted", fmt_g(*v, 10))).collect();
-    if !add.is_empty() {
-        match (0..out.len()).rev().find(|&i| end.is_match(&out[i])) {
-            Some(i) => { out.splice(i..i, add); }
-            None => out.extend(add.iter().map(|a| a.trim().to_string())),
+    if add.is_empty() { return out }
+    match main_end(&mask(&out)) {
+        Some(e) => {
+            let at = out[..e].trim_end_matches([' ', '\t']).len();
+            let nl = if out[..at].ends_with('\n') { "" } else { "\n" };
+            out.insert_str(at, &format!("{nl}{}", add.iter().map(|a| format!("  {a}\n")).collect::<String>()));
         }
+        None => out = format!("{out}\n{}", add.join("\n")),
     }
-    out.join("\n")
+    out
 }
 
 // ---------------------------------------------------------------- handlers

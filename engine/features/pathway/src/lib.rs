@@ -9,6 +9,7 @@
 //! For SBML export with the drawing: [`export_sbml`] (SBML + Antimony in), drawn by PathwayDesigner
 //! (`pd-core`), the editor the Pathway tab embeds; a drawing stored by SBML import and not yet
 //! redrawn there is replayed by [`sbml_with_layout`]. For SBML import keeping the drawing: [`preserve`].
+use hwacha_engine::text::{main_end, mask, with_unit};
 use hwacha_engine::{serde_json, Ctx, Error, Handler};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -40,7 +41,23 @@ pub fn antimony_to_sbml(source: &str) -> Result<String, Error> {
 /// SBML import stored (`@sbml-layout`, `@layout`) while the model has no PathwayDesigner diagram yet.
 pub fn export_sbml(sbml: &str, antimony: &str) -> Result<String, Error> {
     if stored_only(antimony) { return stored_drawing(sbml, antimony) }
-    Ok(graft(sbml, &designer(antimony)?.export_sbml().xml))
+    match designer(antimony) {
+        Ok(v) => Ok(graft(sbml, &v.export_sbml().xml)),
+        Err(_) => stored_drawing(sbml, antimony), // Antimony that PathwayDesigner cannot read still exports
+    }
+}
+
+/// `antimony` with the units after numbers (`k1 = 0.1 per_s`) blanked: PathwayDesigner does not read them.
+fn no_units(antimony: &str) -> String {
+    let unit = Regex::new(r"(?:^|[^\w.])(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[ \t]+([A-Za-z_]\w*)").unwrap();
+    let value = Regex::new(r"=([^=>;\n][^;\n]*)").unwrap(); // not `=>`: there `2 S1` is a stoichiometry
+    let mut out = antimony.to_string();
+    for v in value.captures_iter(&mask(antimony)).map(|c| c.get(1).unwrap().range()) {
+        for u in unit.captures_iter(&mask(antimony)[v.clone()]).map(|c| c.get(1).unwrap()) {
+            out.replace_range(v.start + u.start()..v.start + u.end(), &" ".repeat(u.len()));
+        }
+    }
+    out
 }
 
 /// What the Pathway tab opens for `antimony`, as (file name, text): a drawing stored by SBML
@@ -49,7 +66,7 @@ pub fn export_sbml(sbml: &str, antimony: &str) -> Result<String, Error> {
 pub fn designer_file(antimony: &str) -> (&'static str, String) {
     match stored_only(antimony).then(|| sbml_with_layout(antimony)) {
         Some(Ok(sbml)) => ("model.xml", sbml),
-        _ => ("model.ant", antimony.to_string()),
+        _ => ("model.ant", no_units(antimony)),
     }
 }
 
@@ -62,7 +79,7 @@ fn stored_only(antimony: &str) -> bool {
 /// tab's settings and seed, so the export matches what the tab shows.
 pub fn designer(antimony: &str) -> Result<pd_core::view::DiagramView, Error> {
     let mut v = pd_core::view::DiagramView::default();
-    let (_, _, needs_layout) = v.import_antimony(antimony, &pd_core::antimony::ImportOptions { seed: 1 })
+    let (_, _, needs_layout) = v.import_antimony(&no_units(antimony), &pd_core::antimony::ImportOptions { seed: 1 })
         .map_err(|e| Error::value(e.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; ")))?;
     if needs_layout {
         v.start_layout(pd_core::layout::LayoutParams { separate_cofactors: true, ..Default::default() }, 1);
@@ -82,10 +99,10 @@ pub fn with_diagram(old: &str, drawn: &pd_core::model::Model) -> String {
     let full = pd_core::antimony::export_with_diagram(drawn);
     let drawing = Regex::new(r"(?s)\n?/\*\s*(?:diagram|sbml|@sbml-layout|@layout)\b.*?\*/\n?").unwrap();
     let opts = pd_core::antimony::ImportOptions { seed: 1 };
-    let same = |t: &str| pd_core::antimony::import(t, &opts).map(|i| pd_core::antimony::export(&i.model)).as_deref() == Ok(plain.as_str());
+    let same = |t: &str| pd_core::antimony::import(&no_units(t), &opts).map(|i| pd_core::antimony::export(&i.model)).as_deref() == Ok(plain.as_str());
     let keep = |t: &str| format!("{}\n{}", drawing.replace_all(t, "\n").trim_end(), full[plain.len()..].trim_start());
     if same(old) { return keep(old) }
-    if let Some(t) = pd_core::antimony::import(old, &opts).ok().and_then(|was| as_ops(old, &was.model, drawn)).filter(|t| same(t)) {
+    if let Some(t) = pd_core::antimony::import(&no_units(old), &opts).ok().and_then(|was| as_ops(old, &was.model, drawn)).filter(|t| same(t)) {
         return keep(&t);
     }
     let own = Regex::new(r"(?s)/\*\s*@[\w-]+.*?\*/").unwrap();
@@ -343,32 +360,6 @@ pub fn structure(antimony: &str) -> Result<Structure, Error> {
 
 fn layout_re() -> Regex { Regex::new(r"(?s)/\*\s*@layout\s*(\{.*?\})\s*\*/").unwrap() }
 
-/// Same-length copy with comments blanked and string contents as "___", so regexes only see code.
-fn mask(text: &str) -> String {
-    let b = text.as_bytes();
-    let (mut out, mut i, n) = (b.to_vec(), 0, b.len());
-    let find = |pat: &str, from: usize| text.get(from..).and_then(|s| s.find(pat)).map(|k| k + from);
-    while i < n {
-        let j = if text[i..].starts_with("//") || b[i] == b'#' {
-            find("\n", i).unwrap_or(n)
-        } else if text[i..].starts_with("/*") {
-            find("*/", i + 2).map_or(n, |j| j + 2)
-        } else if b[i] == b'"' {
-            find("\"", i + 1).map_or(n, |j| j + 1)
-        } else {
-            i += 1;
-            while i < n && !text.is_char_boundary(i) { i += 1 }
-            continue;
-        };
-        let fill = if b[i] == b'"' { b'_' } else { b' ' }; // strings stay part of the statement, comments do not
-        for k in out.iter_mut().take(j).skip(i) {
-            if *k != b'\n' && *k != b'"' { *k = fill }
-        }
-        i = j;
-    }
-    String::from_utf8(out).unwrap()
-}
-
 /// End of the statement starting at or before i: next ';' or newline (masked text).
 fn stmt_end(m: &str, i: usize) -> usize {
     let mut j = [m[i..].find(';'), m[i..].find('\n')].into_iter().flatten().min().map_or(m.len(), |k| k + i);
@@ -394,7 +385,7 @@ fn delete(text: &str, s: usize, mut e: usize) -> String {
 /// `no_eq_after`: drop a match followed by '=' (Python's `(?!=)`).
 fn statements(text: &str, head: &str, no_eq_after: bool) -> Vec<(usize, usize, String)> {
     let m = mask(text);
-    let re = Regex::new(&format!(r"(?m)(?:^|;)[ \t]*(?P<h>{head})")).unwrap();
+    let re = Regex::new(&format!(r"(?m)(?:^|;|^[ \t]*model[ \t]+\*?\w+\([^)\n]*\))[ \t]*(?P<h>{head})")).unwrap();
     re.captures_iter(&m).filter_map(|c| {
         let h = c.name("h").unwrap();
         if no_eq_after && m.as_bytes().get(h.end()) == Some(&b'=') && !h.as_str().ends_with(":=") { return None }
@@ -411,9 +402,8 @@ fn word_hits(m: &str, pat: &str, before: &str) -> Vec<usize> {
 /// Add a line at the end of the main model block (before its `end`), else at the end of the code.
 fn insert(text: &str, line: &str) -> String {
     let m = mask(text);
-    let end = Regex::new(r"(?m)^[ \t]*end\b").unwrap().find_iter(&m).last();
-    let (at, indent) = match end {
-        Some(e) => (e.start(), "  "),
+    let (at, indent) = match main_end(&m) {
+        Some(e) => (text[..e].trim_end_matches([' ', '\t']).len(), "  "),
         None => (layout_re().find(text).map_or(text.len(), |l| l.start()), ""),
     };
     let mut before = text[..at].to_string();
@@ -611,7 +601,7 @@ fn set_value(t: &str, op: &Value, _: &Structure) -> Result<String, String> {
     if hits.iter().any(|h| h.2.contains(":=")) { return Err(format!("{vid} is set by an assignment rule (:=); edit the rule instead")) }
     let Some(vs) = hits.last().map(|h| h.1) else { return Ok(insert(t, &format!("{vid} = {val};"))) }; // the last assignment wins
     let e = stmt_end(&mask(t), vs);
-    Ok(format!("{} {val}{}", &t[..vs], &t[e..]))
+    Ok(format!("{} {}{}", &t[..vs], with_unit(&t[vs..e], &val), &t[e..]))
 }
 
 fn annotate(t: &str, op: &Value, st: &Structure) -> Result<String, String> {
