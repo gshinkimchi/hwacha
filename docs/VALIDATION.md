@@ -22,7 +22,8 @@ is a warning or a note, so a model with warnings still passes.
 ### 1. Stoichiometry
 
 What it tests: for each floating species, the sign of its entries in the stoichiometry matrix.
-Species set by a rate rule are skipped.
+Species set by a rule are skipped. A reaction that can run backwards counts both ways: its rate is
+negative when its reactants are at 0 and the other species are present.
 
 | Finding | Severity | Meaning |
 |---|---|---|
@@ -41,15 +42,16 @@ What it tests: which species can ever appear, starting from the initial state.
 1. Mark as present every floating species with an initial concentration above 0, and every
    boundary species.
 2. A reaction can fire when all its reactants (negative net stoichiometry) are present. When it
-   fires, its products become present.
+   fires, its products become present. A reaction that can run backwards also fires from its
+   products and makes its reactants.
 3. Repeat until nothing changes.
 
 | Finding | Severity | Meaning |
 |---|---|---|
-| "X starts at 0 and no reaction chain from the initial state can produce it." | warning | X is never marked present. Species set by a rate rule are skipped. |
+| "X starts at 0 and no reaction chain from the initial state can produce it." | warning | X is never marked present. Species set by a rule are skipped. |
 | "Reaction J can never fire: a reactant is unreachable." | warning | J never fires in the loop above. |
 
-Limits: only stoichiometry is used. Rate laws and modifiers are ignored, so a reaction whose
+Limits: apart from that sign, rate laws and modifiers are ignored, so a reaction whose
 rate is zero because a modifier is 0 counts as able to fire. The zero-flux check (6) catches
 that case.
 
@@ -132,7 +134,7 @@ warning with an R code.
 
 For each reaction the checker
 
-1. reads the kinetic law from the model's SBML,
+1. reads the kinetic law from the model's SBML, with the model's function definitions written out,
 2. checks the symbols it uses,
 3. finds which registered law it is meant to follow (by tree shape, or by a
    `# @ratelaw <id>` comment on or above the reaction),

@@ -40,7 +40,23 @@ pub fn antimony_to_sbml(source: &str) -> Result<String, Error> {
 /// SBML import stored (`@sbml-layout`, `@layout`) while the model has no PathwayDesigner diagram yet.
 pub fn export_sbml(sbml: &str, antimony: &str) -> Result<String, Error> {
     if stored_only(antimony) { return stored_drawing(sbml, antimony) }
-    Ok(graft(sbml, &designer(antimony)?.export_sbml().xml))
+    match designer(antimony) {
+        Ok(v) => Ok(graft(sbml, &v.export_sbml().xml)),
+        Err(_) => stored_drawing(sbml, antimony), // Antimony that PathwayDesigner cannot read still exports
+    }
+}
+
+/// `antimony` with the units after numbers (`k1 = 0.1 per_s`) blanked: PathwayDesigner does not read them.
+fn no_units(antimony: &str) -> String {
+    let unit = Regex::new(r"(?:^|[^\w.])(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[ \t]+([A-Za-z_]\w*)").unwrap();
+    let value = Regex::new(r"=([^=>;\n][^;\n]*)").unwrap(); // not `=>`: there `2 S1` is a stoichiometry
+    let mut out = antimony.to_string();
+    for v in value.captures_iter(&mask(antimony)).map(|c| c.get(1).unwrap().range()) {
+        for u in unit.captures_iter(&mask(antimony)[v.clone()]).map(|c| c.get(1).unwrap()) {
+            out.replace_range(v.start + u.start()..v.start + u.end(), &" ".repeat(u.len()));
+        }
+    }
+    out
 }
 
 /// What the Pathway tab opens for `antimony`, as (file name, text): a drawing stored by SBML
@@ -49,7 +65,7 @@ pub fn export_sbml(sbml: &str, antimony: &str) -> Result<String, Error> {
 pub fn designer_file(antimony: &str) -> (&'static str, String) {
     match stored_only(antimony).then(|| sbml_with_layout(antimony)) {
         Some(Ok(sbml)) => ("model.xml", sbml),
-        _ => ("model.ant", antimony.to_string()),
+        _ => ("model.ant", no_units(antimony)),
     }
 }
 
@@ -62,7 +78,7 @@ fn stored_only(antimony: &str) -> bool {
 /// tab's settings and seed, so the export matches what the tab shows.
 pub fn designer(antimony: &str) -> Result<pd_core::view::DiagramView, Error> {
     let mut v = pd_core::view::DiagramView::default();
-    let (_, _, needs_layout) = v.import_antimony(antimony, &pd_core::antimony::ImportOptions { seed: 1 })
+    let (_, _, needs_layout) = v.import_antimony(&no_units(antimony), &pd_core::antimony::ImportOptions { seed: 1 })
         .map_err(|e| Error::value(e.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; ")))?;
     if needs_layout {
         v.start_layout(pd_core::layout::LayoutParams { separate_cofactors: true, ..Default::default() }, 1);
@@ -82,10 +98,10 @@ pub fn with_diagram(old: &str, drawn: &pd_core::model::Model) -> String {
     let full = pd_core::antimony::export_with_diagram(drawn);
     let drawing = Regex::new(r"(?s)\n?/\*\s*(?:diagram|sbml|@sbml-layout|@layout)\b.*?\*/\n?").unwrap();
     let opts = pd_core::antimony::ImportOptions { seed: 1 };
-    let same = |t: &str| pd_core::antimony::import(t, &opts).map(|i| pd_core::antimony::export(&i.model)).as_deref() == Ok(plain.as_str());
+    let same = |t: &str| pd_core::antimony::import(&no_units(t), &opts).map(|i| pd_core::antimony::export(&i.model)).as_deref() == Ok(plain.as_str());
     let keep = |t: &str| format!("{}\n{}", drawing.replace_all(t, "\n").trim_end(), full[plain.len()..].trim_start());
     if same(old) { return keep(old) }
-    if let Some(t) = pd_core::antimony::import(old, &opts).ok().and_then(|was| as_ops(old, &was.model, drawn)).filter(|t| same(t)) {
+    if let Some(t) = pd_core::antimony::import(&no_units(old), &opts).ok().and_then(|was| as_ops(old, &was.model, drawn)).filter(|t| same(t)) {
         return keep(&t);
     }
     let own = Regex::new(r"(?s)/\*\s*@[\w-]+.*?\*/").unwrap();
@@ -369,6 +385,34 @@ fn mask(text: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// Start of the `end` that closes the main model in masked text: the `*` model, else the last one.
+/// None for a flat model; the `end` of a function definition does not count.
+fn main_end(masked: &str) -> Option<usize> {
+    let (mut open, mut last, mut starred) = (None, None, None);
+    let mut at = 0;
+    for w in masked.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        match w {
+            "function" => open = None,
+            "model" | "module" if open.is_none() => open = Some(masked[at + w.len()..].trim_start().starts_with('*')),
+            "end" => if let Some(star) = open.take() {
+                last = Some(at);
+                if star { starred = last }
+            },
+            _ => {}
+        }
+        at += w.len() + masked[at + w.len()..].chars().next().map_or(0, char::len_utf8);
+    }
+    starred.or(last)
+}
+
+/// `new` with the unit of the value it replaces: `0.1 per_s` -> `0.3 per_s`.
+fn with_unit(old: &str, new: &str) -> String {
+    match old.trim().split_once([' ', '\t']) {
+        Some((n, unit)) if n.parse::<f64>().is_ok() && unit.trim().chars().all(|c| c.is_alphanumeric() || c == '_') => format!("{new} {}", unit.trim()),
+        _ => new.to_string(),
+    }
+}
+
 /// End of the statement starting at or before i: next ';' or newline (masked text).
 fn stmt_end(m: &str, i: usize) -> usize {
     let mut j = [m[i..].find(';'), m[i..].find('\n')].into_iter().flatten().min().map_or(m.len(), |k| k + i);
@@ -401,7 +445,7 @@ fn delete(text: &str, s: usize, mut e: usize) -> String {
 /// `no_eq_after`: drop a match followed by '=' (Python's `(?!=)`).
 fn statements(text: &str, head: &str, no_eq_after: bool) -> Vec<(usize, usize, String)> {
     let m = mask(text);
-    let re = Regex::new(&format!(r"(?m)(?:^|;)[ \t]*(?P<h>{head})")).unwrap();
+    let re = Regex::new(&format!(r"(?m)(?:^|;|^[ \t]*model[ \t]+\*?\w+\([^)\n]*\))[ \t]*(?P<h>{head})")).unwrap();
     re.captures_iter(&m).filter_map(|c| {
         let h = c.name("h").unwrap();
         if no_eq_after && m.as_bytes().get(h.end()) == Some(&b'=') && !h.as_str().ends_with(":=") { return None }
@@ -422,9 +466,8 @@ fn word_hits(m: &str, pat: &str, before: &str) -> Vec<usize> {
 /// Add a line at the end of the main model block (before its `end`), else at the end of the code.
 fn insert(text: &str, line: &str) -> String {
     let m = mask(text);
-    let end = Regex::new(r"(?m)^[ \t]*end\b").unwrap().find_iter(&m).last();
-    let (at, indent) = match end {
-        Some(e) => (e.start(), "  "),
+    let (at, indent) = match main_end(&m) {
+        Some(e) => (text[..e].trim_end_matches([' ', '\t']).len(), "  "),
         None => (layout_re().find(text).map_or(text.len(), |l| l.start()), ""),
     };
     let mut before = text[..at].to_string();
@@ -625,7 +668,7 @@ fn set_value(t: &str, op: &Value, _: &Structure) -> Result<String, String> {
     let m = mask(t);
     let at = hits.last().map(|h| (h.1, stmt_end(&m, h.1))).max(declared(&m, vid));
     let Some((vs, e)) = at else { return Ok(insert(t, &format!("{vid} = {val};"))) }; // the last assignment wins
-    Ok(format!("{} {val}{}", &t[..vs], &t[e..]))
+    Ok(format!("{} {}{}", &t[..vs], with_unit(&t[vs..e], &val), &t[e..]))
 }
 
 /// Where the last declaration that gives `id` a value has it: `const k1 = 0.1, k2 = 0.2` (masked text; commas in a call
@@ -950,6 +993,23 @@ fn search_annotation(_: &Ctx, p: &Value) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn main_model_end() {
+        let end = |t: &str| main_end(&mask(t)).map(|i| t[..i].matches('\n').count());
+        assert_eq!(end("function f(x)\n x\nend\nk = 1"), None);
+        assert_eq!(end("model m()\n k = 1 // end\nend // end\nfunction f(x)\n x\nend"), Some(2));
+        assert_eq!(end("model *a()\nend\nmodel b()\nend"), Some(1));
+        assert_eq!(end("model a()\nend\nmodel b() k = 1; end"), Some(2));
+    }
+
+    #[test]
+    fn units_stay() {
+        assert_eq!(with_unit(" 0.1 per_s", "3"), "3 per_s");
+        assert_eq!(with_unit("0.1", "3"), "3");
+        assert_eq!(with_unit("2 * a", "3"), "3");
+        assert_eq!(with_unit("a b", "3"), "3");
+    }
+
     #[test]
     fn python_number_formats() {
         for (v, s) in [(10.0, "10.0"), (0.1, "0.1"), (1e-7, "1e-07"), (1e16, "1e+16"), (-2.5, "-2.5"), (123456.789, "123456.789"), (0.0001, "0.0001"), (1.5e-5, "1.5e-05")] {

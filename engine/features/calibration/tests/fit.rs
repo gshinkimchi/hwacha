@@ -807,6 +807,29 @@ fn condition_parameter_is_estimated() {
     assert!(errors.contains(&"parameter 'b_S1' is not in the model".to_string()), "{errors:?}");
 }
 
+#[test]
+fn data_files_from_spreadsheets() {
+    use hwacha_calibration::data::parse_data;
+    let ctx = Ctx::for_source("J: EGF -> EGFR1; k*EGF; k = 1; S = 2; EGF = 1; EGFR1 = 0").unwrap();
+    let rows = |text: &str| { let r = parse_data(&ctx, &json!({"text": text, "filename": "d.csv"})).unwrap(); (r["columns"].clone(), r["rows"].clone(), r["timeColumn"].clone()) };
+    let want = (json!(["time", "S1"]), json!([[0.0, 10.5], [1.0, 7.25]]), json!("time"));
+    assert_eq!(rows("time\tS1\n0\t10.5\n1\t7.25\n"), want, "tabs in a .csv file");
+    assert_eq!(rows("time\tS1\n0\t10,5\n1\t7,25\n"), want, "tabs and decimal commas");
+    assert_eq!(rows("time;S1\n0,0;10,5\n1,0;7,25\n"), want, "more decimal commas than semicolons");
+    assert_eq!(rows("time;S1\n0;10,5 ± 0,3\n1;7,25 ± 0,2\n"), want, "errors with decimal commas");
+    let r = parse_data(&ctx, &json!({"text": "time;S1\n0;10,5 ± 0,3\n"})).unwrap();
+    assert_eq!(hwacha_calibration::data::cell(r["cells"][0][1].as_str().unwrap()), Ok(Some((10.5, Some(0.3)))), "the error stays readable");
+    assert_eq!(rows("sep=;\r\ntime;S1\r\n0;10,5\r\n1;7,25\r\n"), want, "Excel's sep line");
+    assert_eq!(rows("time,\"S1\"\n0,10.5\n1,7.25\n"), want);
+    assert_eq!(rows("time,\"S1; total\"\n0,1\n").0, json!(["time", "S1; total"]));
+    assert_eq!(rows("S,time\n3,0\n4,1\n").2, "time", "S is a species when there is a time column");
+    let r = parse_data(&ctx, &json!({"text": r#"{"columns": ["time", "S1"], "rows": [{"S1": 10.5, "time": 0}, {"time": 1, "S1": 7.25}]}"#})).unwrap();
+    assert_eq!(r["rows"], want.1);
+    let map = handlers().into_iter().find(|h| h.0 == "calib.suggestMapping").unwrap().1;
+    let m = map(&ctx, &json!({"columns": ["EGFR1 (nM)", "EGF_r2", "EGF rep1"]})).unwrap();
+    assert_eq!(m["mappings"].as_array().unwrap().iter().map(|m| m["target"].as_str().unwrap()).collect::<Vec<_>>(), ["EGFR1", "EGF", "EGF"]);
+}
+
 /// A species named S before the time column is not the time (s, h are also unit names).
 #[test]
 fn time_column_wins_over_a_species_named_s() {
