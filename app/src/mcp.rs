@@ -16,7 +16,7 @@ const SUPPORTED: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const EXCLUDED: [&str; 2] = ["script.", "ai."];
 /// chars of tool-result JSON; Claude Code drops a server on a stdout line over 16 MB (the reply carries it twice)
 const MAX_RESULT: usize = 4_000_000;
-const MAX_ROWS: usize = 2000;
+use hwacha::sim::MAX_ROWS;
 /// tools that replace the session's model: run on the reader thread, in request order
 const LOADS: [&str; 4] = ["load_model", "load_example", "load_biomodel", "open_project"];
 /// hidden with --safe: save_project writes the app's project store (with id it replaces a saved project's model, outside
@@ -54,14 +54,14 @@ pub fn serve(root: PathBuf, safe: bool) {
                               protocol: Mutex::new(PROTOCOL.into()) });
     eprintln!("[hwacha mcp] root={} tools={}", s.root.display(), s.tools.len());
     let mut threads = vec![];
-    for line in std::io::stdin().lock().lines() {
+    for line in std::io::stdin().lock().split(b'\n') { // bytes: a line that is not UTF-8 is a parse error, not the end
         let Ok(line) = line else { break };
-        if line.trim().is_empty() { continue; }
-        let msg: Value = match serde_json::from_str(&line) {
+        if line.trim_ascii().is_empty() { continue; }
+        let msg: Value = match serde_json::from_slice(&line) {
             Ok(m) => m,
             Err(e) => { send(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}})); continue; }
         };
-        for m in if let Value::Array(a) = msg { a } else { vec![msg] } {
+        for m in match msg { Value::Array(a) if !a.is_empty() => a, m => vec![m] } {
             // long jobs on a thread: ping and cancel still work. Tools that replace the model run here, in order,
             // so a call sent after them sees the new model (else a pipelined simulate could beat load_model).
             if m["method"] == "tools/call" && m.get("id").is_some() && !LOADS.contains(&m["params"]["name"].as_str().unwrap_or_default()) {
@@ -84,7 +84,12 @@ fn send(v: &Value) {
 
 impl Server {
     fn dispatch(self: &Arc<Self>, m: Value) {
-        let (Some(method), id) = (m["method"].as_str(), m.get("id").cloned()) else { return };
+        let (Some(method), id) = (m["method"].as_str(), m.get("id").cloned()) else {
+            if m.get("result").or(m.get("error")).is_none() { // a reply from the client needs no answer
+                send(&json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "Invalid Request: a request is an object with a method."}}));
+            }
+            return;
+        };
         let r = self.handle(method, &m["params"], id.as_ref());
         let Some(id) = id else { return };
         send(&match r {
@@ -134,8 +139,11 @@ impl Server {
             let msg: String = data.to_string().chars().take(2000).collect();
             send(&json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": n, "message": msg}}));
         }, cancel);
-        let args = if p["arguments"].is_object() { p["arguments"].clone() } else { json!({}) };
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (tool.run)(self, &args, &ctx)))
+        let mut args = if p["arguments"].is_null() { json!({}) } else { p["arguments"].clone() };
+        // an app tool with no window open answers that first
+        let closed = name.starts_with(app_bridge::PREFIX) && !hwacha::bridge::bridge_dir().join("bridge.json").exists();
+        let checked = if closed { Ok(()) } else { check(&tool.schema, &mut args, "arguments") };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checked.and_then(|()| (tool.run)(self, &args, &ctx))))
             .unwrap_or_else(|_| Err(Error::runtime("The tool panicked.")))
             .and_then(|mut v| {
                 // an image result: sent as an MCP image block, not as text
@@ -169,7 +177,8 @@ impl Server {
         let q = self.root.join(p);
         if q.components().any(|c| c == Component::ParentDir) { return Err(out()); }
         let mut a = q.as_path();
-        while !a.exists() { a = a.parent().ok_or_else(out)?; }
+        // not exists(): a link to a missing file outside the root would pass as a new file here, and the write follow it
+        while a.symlink_metadata().is_err() { a = a.parent().ok_or_else(out)?; }
         let rest = q.strip_prefix(a).unwrap(); // empty when q exists: join("") would add a trailing '/' (ENOTDIR on a file)
         let real = a.canonicalize().map_err(|_| out())?;
         let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
@@ -210,7 +219,7 @@ impl Server {
             let svg = bifurcation_svg(a["title"].as_str().unwrap_or(""), parameter, y, yi, branches, special);
             pd_export::svg_to_pixmap(&svg).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         } else if a["kind"] == "interaction" {
-            pd_export::svg_to_pixmap(&interaction_svg(&self.interaction(a)?)).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
+            pd_export::svg_to_pixmap(&interaction_svg(&self.interaction(a, ctx)?)).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         } else if a["kind"] == "pathway" {
             let mut m = pd_core::antimony::import(&self.source()?, &pd_core::antimony::ImportOptions { seed: 1 })
                 .map_err(|d| Error::value(d.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))?;
@@ -248,7 +257,6 @@ impl Server {
             let imp = hwacha_sbml_import::sbml_to_antimony(text).map_err(Error::value)?;
             (imp.antimony, imp.warnings)
         } else { (text.to_string(), vec![]) };
-        *self.session() = Session::default(); // the session keeps a same-text model as is (state after a run): a load starts fresh
         let mut v = self.info(Some(&text))?;
         if !notes.is_empty() { v["importNotes"] = json!(notes); }
         Ok(v)
@@ -261,8 +269,15 @@ impl Server {
 
     fn source(&self) -> Result<String, Error> { self.session().source().map(String::from).ok_or_else(|| Error::runtime("No model loaded.")) }
 
+    /// The loaded model's ids and values as its text gives them: the session's own hold the state after the last run.
+    fn model_info(&self) -> Result<hwacha_engine::ModelInfo, Error> { Session::default().load_model(Some(&self.source()?)) }
+
     fn info(&self, text: Option<&str>) -> Result<Value, Error> {
-        let mut v = serde_json::to_value(self.session().load_model(text)?)?;
+        let info = match text {
+            Some(_) => self.session().load_model(text)?,
+            None => self.model_info()?,
+        };
+        let mut v = serde_json::to_value(info)?;
         for k in ["floatingSpecies", "boundarySpecies", "parameters"] { // id -> value, as the Python server returned
             v[k] = Value::Object(v[k].as_array().into_iter().flatten().map(|p| (p[0].as_str().unwrap_or_default().to_string(), p[1].clone())).collect());
         }
@@ -291,7 +306,7 @@ impl Server {
         if let Some(p) = a["csv"].as_str() { v["written"] = json!(self.write(p, hwacha::sim::csv(&tc.column_names, &tc.rows))?); }
         let n = tc.rows.len();
         if n > MAX_ROWS { // evenly spaced, first and last kept
-            let rows: Vec<&Vec<f64>> = (0..MAX_ROWS).map(|i| &tc.rows[i * (n - 1) / (MAX_ROWS - 1)]).collect();
+            let rows: Vec<&Vec<f64>> = hwacha::sim::sample_indices(n).map(|i| &tc.rows[i]).collect();
             v["note"] = json!(format!("Downsampled from {n} to {MAX_ROWS} evenly spaced rows (first and last kept); ask for fewer points for the full grid."));
             v["rows"] = json!(rows);
         }
@@ -299,14 +314,14 @@ impl Server {
     }
 
     /// interaction_graph: the signed map at `point`, with `orbit` {start, end, points} if given.
-    fn interaction(&self, a: &Value) -> Result<hwacha_engine::InteractionMap, Error> {
+    fn interaction(&self, a: &Value, ctx: &Ctx) -> Result<hwacha_engine::InteractionMap, Error> {
         let o = &a["orbit"];
         let req = hwacha_engine::InteractionRequest {
             variable_values: values(&a["values"])?,
             point: if a["point"].is_null() { Default::default() } else { serde_json::from_value(a["point"].clone())? },
             orbit: o.is_object().then(|| (o["start"].as_f64().unwrap_or(0.0), o["end"].as_f64().unwrap_or(10.0), o["points"].as_u64().unwrap_or(200) as usize)),
         };
-        hwacha_engine::interaction_map(&self.source()?, &req)
+        hwacha_engine::interaction_map(&self.source()?, &req, ctx.cancel_flag())
     }
 
     fn steady(&self, a: &Value) -> Result<Value, Error> {
@@ -346,6 +361,9 @@ impl Server {
                     let selection = simulation_selection(&mut session, &a["selections"])?;
                     let req = SteadyStateRequest { variable_values: values(&vals)?, ..Default::default() };
                     let (value, selected) = session.steady_state_selected(None, &req, &selection)?;
+                    if let Some(s) = selection.iter().find(|s| !selected.iter().any(|c| c.name == **s)) {
+                        return Err(Error::value(format!("selection '{s}' is not a species or ODE state; a steady-state scan returns only those.")));
+                    }
                     let concentrations: Map<_, _> = selected.into_iter().map(|c| (c.name, json!(c.value))).collect();
                     Ok(json!({"value": value, "concentrations": concentrations}))
                 })()
@@ -373,7 +391,7 @@ impl Server {
                     .filter_map(|p| Some((p["id"].as_str()?.to_string(), p["estimate"].as_f64()?))).collect()
             }
         };
-        let (new, missing) = update_parameters(&src, &params);
+        let (new, missing) = hwacha_pathway::set_values(&src, &params)?;
         let mut out = json!({"antimony": new, "parameters": params.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>(),
                              "notFound": missing, "diff": hwacha_pathway::diff(&src, &new)});
         if a["write"].as_bool().unwrap_or(false) { out["written"] = json!(self.write(a["path"].as_str().unwrap_or("model_proposed.ant"), &new)?); }
@@ -405,26 +423,50 @@ fn values(v: &Value) -> Result<Values, Error> {
         .collect()
 }
 
-/// Replace `id = value` statements in Antimony; ids with no assignment are appended. -> (text, appended ids)
-fn update_parameters(src: &str, params: &[(String, f64)]) -> (String, Vec<String>) {
-    let (mut text, mut appended) = (src.to_string(), vec![]);
-    for (id, v) in params {
-        let mut hit = false;
-        text = text.split_inclusive([';', '\n']).map(|stmt| {
-            let body = stmt.trim_start();
-            let rest = body.strip_prefix(id.as_str()).map(str::trim_start).and_then(|r| r.strip_prefix('='));
-            match rest {
-                Some(r) if !r.starts_with('=') => {
-                    hit = true;
-                    let end = stmt.trim_end_matches([';', '\n']);
-                    format!("{}{id} = {v}{}", &stmt[..stmt.len() - body.len()], &stmt[end.len()..])
-                }
-                _ => stmt.to_string(),
-            }
-        }).collect();
-        if !hit { appended.push(id.clone()); text = format!("{}\n{id} = {v}\n", text.trim_end_matches('\n')); }
+/// `v` against the tool's own input schema, so a wrong, missing or misspelled argument is an error, not a default.
+/// Covers the keywords `tools` uses. A null named argument counts as absent, and 50.0 is an integer (made one here).
+fn check(schema: &Value, v: &mut Value, at: &str) -> Result<(), Error> {
+    let bad = |what: String| Err(Error::value(format!("{at} {what}")));
+    let known = || schema["properties"].as_object().filter(|n| !n.is_empty())
+        .map_or("It takes none.".into(), |n| format!("Known: {}.", n.keys().cloned().collect::<Vec<_>>().join(", ")));
+    if let Some(options) = schema["oneOf"].as_array() {
+        if options.iter().any(|o| check(o, &mut v.clone(), at).is_ok()) { return Ok(()); }
+        return bad(format!("is not valid: {}", schema["description"].as_str().unwrap_or_default()));
     }
-    (text, appended)
+    if let Some(options) = schema["enum"].as_array() {
+        if !options.contains(v) { return bad(format!("must be one of {}, not {v}.", options.iter().map(Value::to_string).collect::<Vec<_>>().join(", "))); }
+    }
+    let types: Vec<&str> = schema["type"].as_array().map_or_else(|| schema["type"].as_str().into_iter().collect(), |a| a.iter().filter_map(Value::as_str).collect());
+    if types.contains(&"integer") && let Some(x) = v.as_f64().filter(|x| v.is_f64() && x.fract() == 0.0 && x.abs() < 9e15) { *v = json!(x as i64); }
+    let fits = |t: &&str| match *t {
+        "integer" => v.is_i64() || v.is_u64(), "number" => v.is_number(), "string" => v.is_string(), "boolean" => v.is_boolean(),
+        "array" => v.is_array(), "null" => v.is_null(), _ => v.is_object(),
+    };
+    if !types.is_empty() && !types.iter().any(fits) { return bad(format!("must be of type {}, not {}.", types.join(" or "), v.to_string().chars().take(80).collect::<String>())); }
+    if let Some(x) = v.as_f64() {
+        if let Some(lo) = schema["minimum"].as_f64().filter(|lo| x < *lo) { return bad(format!("must be at least {lo}, not {v}.")); }
+        if let Some(hi) = schema["maximum"].as_f64().filter(|hi| x > *hi) { return bad(format!("must be at most {hi}, not {v}.")); }
+    }
+    match v {
+        Value::Array(a) if schema["items"].is_object() => for (i, x) in a.iter_mut().enumerate() { check(&schema["items"], x, &format!("{at}[{i}]"))?; },
+        Value::Object(m) => {
+            let named = schema["properties"].as_object();
+            for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if m.get(k).is_none_or(Value::is_null) { return bad(format!("must include '{k}'. {}", known())); }
+            }
+            for (k, x) in m {
+                if let Some(s) = named.and_then(|n| n.get(k)) {
+                    if !x.is_null() { check(s, x, k)?; }
+                } else if schema["additionalProperties"] == false {
+                    return bad(format!("cannot include '{k}'. {}", known()));
+                } else if schema["additionalProperties"].is_object() {
+                    check(&schema["additionalProperties"], x, &format!("{at}.{k}"))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Text as glyph outlines (resvg here draws no fonts).
@@ -573,6 +615,25 @@ fn interaction_svg(m: &hwacha_engine::InteractionMap) -> String {
     o + "</svg>"
 }
 
+/// The `ops` of `pathway_edit` and `app_pathway_edit`, with each operation's fields: a model sees only this schema.
+fn edit_ops() -> Value {
+    let side = json!({"type": ["string", "array"], "items": {}, "description": "addReaction: as text, \"2 A + B\", or a list of species ids."});
+    json!({"type": "array", "items": {"type": "object", "required": ["op"], "additionalProperties": true, "properties": {
+        "op": {"type": "string", "enum": ["addSpecies", "removeSpecies", "renameSpecies", "addReaction", "removeReaction", "setRateLaw", "setValue",
+            "annotate", "unannotate", "setLayout"]},
+        "id": {"type": "string", "description": "The species, reaction or parameter; for addSpecies and addReaction the new name. Only setLayout and addReaction (named J1, J2, ...) can go without."},
+        "value": {"type": "number", "description": "setValue: the new parameter value or initial value."},
+        "newId": {"type": "string", "description": "renameSpecies: the new name."},
+        "initial": {"type": "number", "description": "addSpecies: initial value (default 0)."},
+        "compartment": {"type": "string", "description": "addSpecies."}, "boundary": {"type": "boolean", "description": "addSpecies: held constant."},
+        "cascade": {"type": "boolean", "description": "removeSpecies: also remove the reactions that use it."},
+        "reactants": side, "products": side, "reversible": {"type": "boolean", "description": "addReaction (default true)."},
+        "rate": {"type": "string", "description": "addReaction, setRateLaw: the rate law, for example k1*S1."},
+        "uri": {"type": "string", "description": "annotate, unannotate."}, "qualifier": {"type": "string", "description": "annotate, unannotate (default is)."},
+        "positions": {"type": "object", "description": "setLayout: {\"S1\": {\"x\": 0, \"y\": 0}}."}
+    }}, "description": "Edits in order, for example [{\"op\": \"setValue\", \"id\": \"k1\", \"value\": 0.3}]."})
+}
+
 fn obj(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
 }
@@ -602,6 +663,8 @@ fn tools(reg: &Registry) -> Vec<Tool> {
                        "objective": {"enum": ["sse", "wlsq", "gauss_nll"]}, "method": {"type": "string"}, "options": any},
         "required": ["experiments", "parameters"]});
     let sel = json!({"type": "array", "items": {"type": "string"}});
+    let course = json!({"startTime": {"type": "number", "default": 0}, "endTime": {"type": "number", "default": 20},
+        "numberOfPoints": {"type": "integer", "default": 200, "minimum": 2}, "selections": sel});
     let est = json!({"type": "object", "additionalProperties": {"type": "number"}, "description": "The fit's estimates by parameter id, in model units."});
     let mut t: Vec<Tool> = vec![];
     let mut add = |name: &str, desc: &str, schema: Value, run: Run| t.push(Tool { name: name.into(), desc: desc.into(), schema, run });
@@ -677,8 +740,8 @@ fn tools(reg: &Registry) -> Vec<Tool> {
     add("inspect_model", "Structure of the loaded model: species, reactions, parameters with values, compartments, stoichiometry, the plottable variables by group (variables) and the ids sliders and scans can set (settable).",
         obj(json!({}), &[]), Box::new(|s, _, _| {
         let mut v = s.info(None)?;
+        let mi = s.model_info()?;
         let mut ses = s.session();
-        let mi = ses.load_model(None)?;
         v["variables"] = Value::Object(hwacha::sim::variable_groups(&mi).into_iter().map(|(g, ids)| (g.to_string(), json!(ids))).collect());
         v["settable"] = json!(hwacha::sim::settable(&mi).into_iter().map(|(name, label, value)| json!({"name": name, "label": label, "value": value})).collect::<Vec<_>>());
         let rr = ses.model(None)?;
@@ -698,14 +761,14 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         "values": values_s, "reset": {"type": "boolean", "default": true},
         "stochastic": {"type": "boolean", "default": false, "description": "Gillespie SSA instead of ODE."},
         "replicates": {"type": "integer", "default": 1, "minimum": 1, "description": "Stochastic: >1 returns mean and mean ± sd columns."},
-        "seed": {"type": "integer", "default": 0, "description": "Stochastic: replicate i uses seed + i."},
+        "seed": {"type": "integer", "default": 0, "minimum": 0, "description": "Stochastic: replicate i uses seed + i."},
         "csv": {"type": "string", "description": "Also write the full result as CSV to this path under the root (Export CSV); returns written."}}), &[]),
         Box::new(|s, a, c| s.simulate(a, c)));
     add("export_file", "Write the loaded model to a file under the root, as File > Export does: antimony (.ant), sbml (.xml, with the \
         diagram's Layout/Render), sedml, omex (COMBINE archive) or python (a script reproducing the time course). Returns written.",
         obj(json!({"kind": {"enum": ["antimony", "sbml", "sedml", "omex", "python"]}, "path": path_s,
-            "startTime": {"type": "number", "default": 0}, "endTime": {"type": "number", "default": 20},
-            "numberOfPoints": {"type": "integer", "default": 200}, "selections": sel.clone()}), &["kind", "path"]),
+            "startTime": course["startTime"], "endTime": course["endTime"],
+            "numberOfPoints": course["numberOfPoints"], "selections": course["selections"]}), &["kind", "path"]),
         Box::new(|s, a, c| {
         let kind = a["kind"].as_str().unwrap_or_default();
         let body = if kind == "omex" { hwacha_export::omex_bytes(c, a)? } else {
@@ -724,7 +787,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         {source, target, value = J[target][source], scaled, sign, contributingReactions {reaction, sign}, signConstancy} (self-loops have \
         source == target) and feedback loops {species, sign, gainProduct}. Gain products of loops of different lengths are not comparable. \
         No symbolic expressions: the engine gives J numerically.",
-        obj(json!({"values": values_s, "point": point_s, "orbit": orbit_s}), &[]), Box::new(|s, a, _| Ok(serde_json::to_value(s.interaction(a)?)?)));
+        obj(json!({"values": values_s, "point": point_s, "orbit": orbit_s}), &[]), Box::new(|s, a, ctx| Ok(serde_json::to_value(s.interaction(a, ctx)?)?)));
     add("mca", "Metabolic control analysis at steady state: scaled flux and concentration control coefficients and elasticities.",
         obj(json!({"values": values_s}), &[]), Box::new(|s, a, _| {
         let ss = s.steady(a)?;
@@ -735,9 +798,9 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         time_course mode one trajectory per value. Both default to floating species and ODE states. Reports progress; cancellable (returns the points done); stops at the reply size limit with truncated: true and the points done.", obj(json!({
         "parameter": {"type": "string", "description": "Id to vary, e.g. 'k1' or 'init([S1])'."},
         "values": {"type": "array", "items": {"type": "number"}}, "start": {"type": "number"}, "stop": {"type": "number"},
-        "steps": {"type": "integer", "minimum": 2, "maximum": 1000}, "log": {"type": "boolean", "default": false},
+        "steps": {"type": "integer", "default": 11, "minimum": 2, "maximum": 1000}, "log": {"type": "boolean", "default": false},
         "mode": {"enum": ["steady_state", "time_course"], "default": "steady_state"}, "selections": sel,
-        "end": {"type": "number", "default": 10}, "points": {"type": "integer", "default": 101}}), &["parameter"]),
+        "end": {"type": "number", "default": 10}, "points": {"type": "integer", "default": 101, "minimum": 2, "maximum": 100000}}), &["parameter"]),
         Box::new(|s, a, c| s.scan(a, c)));
 
     if has("calib.parseData") {
@@ -766,7 +829,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         for (name, method, desc) in [
             ("run_local_fit", "trf", "Local fit (default trf; method may be trf, lm, lbfgsb, nelder)."),
             ("run_multistart_fit", "multistart", "Multistart local fits from sampled starts (options.starts, sampler, seed)."),
-            ("run_global_fit", "de", "Global fit (default differential evolution; or dual_annealing)."),
+            ("run_global_fit", "de", "Global fit (default de, differential evolution; or pso, shade)."),
             ("run_hybrid_fit", "hybrid", "Global search followed by local refinement.")] {
             add(name, &format!("{desc} Long; reports progress; result is stored for get_fit_results."),
                 obj(json!({"problem": problem, "method": {"type": "string", "default": method}}), &["problem"]), Box::new(move |s, a, c| {
@@ -782,15 +845,15 @@ fn tools(reg: &Registry) -> Vec<Tool> {
             }));
         }
         add("get_fit_results", "Results of a fit run in this MCP session.",
-            obj(json!({"fit_id": {"type": "integer", "description": "Default: latest."}}), &[]), Box::new(|s, a, _| s.fit(&a["fit_id"])));
+            obj(json!({"fit_id": {"type": "integer", "minimum": 0, "description": "Default: latest."}}), &[]), Box::new(|s, a, _| s.fit(&a["fit_id"])));
     }
     let bifurcation_props = json!({"parameter": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"},
-        "direction": {"enum": ["both", "+", "-"], "default": "both"}, "maxPoints": {"type": "integer", "default": 1000},
+        "direction": {"enum": ["both", "+", "-"], "default": "both"}, "maxPoints": {"type": "integer", "default": 1000, "minimum": 2},
         "switch": {"type": "boolean", "default": false}, "maxStep": {"type": "number", "default": 0.1}});
     let mut png_props = json!({"kind": {"enum": ["plot", "pathway", "interaction", "bifurcation"], "default": "plot"}, "path": path_s,
-        "title": {"type": "string"}, "xLabel": {"type": "string"}, "yLabel": {"type": "string"}, "x": {"type": "array", "items": {"type": "number"}},
-        "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}},
-        "start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer"}, "selections": sel.clone(), "values": values_s.clone(),
+        "title": {"type": "string"}, "xLabel": {"type": "string"}, "yLabel": {"type": "string"}, "x": {"type": "array", "items": {"type": ["number", "null"]}},
+        "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": ["number", "null"]}}},
+        "start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer", "minimum": 2, "maximum": 100000}, "selections": sel.clone(), "values": values_s.clone(),
         "point": point_s, "orbit": orbit_s, "y": {"type": "string", "description": "Bifurcation y-axis state variable. Default: the first state variable."}});
     png_props.as_object_mut().unwrap().extend(bifurcation_props.as_object().unwrap().clone());
     add("export_png", "Draw a figure as PNG and return it as an image in the reply. With path, also write it to a NEW file under \
@@ -804,8 +867,8 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         Box::new(|s, a, c| s.png(a, c)));
     add("propose_parameter_update", "Propose new Antimony with updated parameter values; returns the text and a diff. Never changes the \
         loaded model; writes a file under the root only with write:true.", obj(json!({
-        "parameters": {"type": "object", "additionalProperties": {"type": "number"}},
-        "fit_id": {"type": "integer", "description": "Use estimates from this fit (default latest) if parameters is absent."},
+        "parameters": {"type": "object", "additionalProperties": {"type": "number"}, "description": "New values by id, for example {\"k1\": 0.3}."},
+        "fit_id": {"type": "integer", "minimum": 0, "description": "Use estimates from this fit (default latest) if parameters is absent."},
         "path": path_s, "write": write_s}), &[]), Box::new(|s, a, _| s.propose(a)));
 
     // every other registered handler as <area>_<verb>; ai.* / script.* never
@@ -823,9 +886,16 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         ("val.tools", obj(json!({}), &[])),
         ("val.runAll", json!({"type": "object", "properties": {"tools": {"type": "array", "items": {"type": "string"}}, "data": any, "options": any}, "additionalProperties": true})),
         ("pathway.graph", obj(json!({}), &[])),
-        ("pathway.edit", json!({"type": "object", "properties": {"ops": {"type": "array", "items": any}}, "required": ["ops"], "additionalProperties": true})),
+        ("pathway.edit", json!({"type": "object", "properties": {"ops": edit_ops()}, "required": ["ops"], "additionalProperties": true})),
         ("pathway.validateEdit", obj(json!({"antimony": {"type": "string"}}), &["antimony"])),
         ("pathway.searchAnnotation", obj(json!({"query": {"type": "string"}, "db": {"enum": ["chebi", "uniprot", "go"]}}), &["query"])),
+        ("export.antimony", obj(json!({}), &[])),
+        ("export.sbml", obj(json!({}), &[])),
+        ("export.sedml", obj(course.clone(), &[])),
+        ("export.omex", obj(course.clone(), &[])),
+        ("export.python", json!({"type": "object", "properties": course, "additionalProperties": true})),
+        ("export.csv", json!({"type": "object", "properties": {"columnNames": {"type": "array"}, "rows": {"type": "array", "items": {"type": "array"}}},
+            "required": ["columnNames", "rows"], "additionalProperties": true})),
         ("model.info", obj(json!({}), &[])),
         ("bifurcation.setup", obj(json!({}), &[])),
         ("bifurcation.run", obj(bifurcation_props, &[])),
@@ -861,8 +931,13 @@ mod tests {
     fn names_and_parameter_update() {
         assert_eq!(super::tool_name("calib.parseData"), "calib_parse_data");
         assert_eq!(super::tool_name("export.sedml"), "export_sedml");
-        let (t, miss) = super::update_parameters("k1 = 0.5; k10 = 2\nk2=1\n", &[("k1".into(), 0.75), ("k3".into(), 3.0)]);
-        assert_eq!(t, "k1 = 0.75; k10 = 2\nk2=1\nk3 = 3\n");
+        let (t, miss) = hwacha_pathway::set_values("k1 = 0.5; k10 = 2\nk2=1\n", &[("k1".into(), 0.75), ("k3".into(), 3.0)]).unwrap();
+        assert_eq!(t, "k1 = 0.75; k10 = 2\nk2=1\nk3 = 3;\n");
         assert_eq!(miss, vec!["k3"]);
+        // the comment stays, init([A]) is A's own assignment, a new value goes inside the model block, a rule is refused
+        let src = "model m()\n  J1: A -> ; k1*A\n  A = 1; k1 = 0.5 // Smith 2001\n  r := 2*A\nend\n";
+        let (t, _) = hwacha_pathway::set_values(src, &[("k1".into(), 0.7), ("init([A])".into(), 3.0), ("k3".into(), 2.0)]).unwrap();
+        assert_eq!(t, "model m()\n  J1: A -> ; k1*A\n  A = 3; k1 = 0.7 // Smith 2001\n  r := 2*A\n  k3 = 2;\nend\n");
+        assert!(hwacha_pathway::set_values(src, &[("r".into(), 1.0)]).is_err());
     }
 }

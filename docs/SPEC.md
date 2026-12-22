@@ -4,16 +4,16 @@ What each part of the app does. For downloads and building see [README.md](../RE
 
 ## The window
 
-- **Menu bar.** File (New Project, Import File, Open from BioModels, Examples, Download as Antimony or SBML, Close Project), View (Sliders, Light Theme), Run (Simulate Time Course, Compute Steady State, Run Parameter Scan, Run Current Panel, Cancel Simulation), Export (Antimony, SBML, SED-ML, COMBINE archive, Python script) and Help (Antimony Reference, About).
-- **Toolbar.** Under the menus: New, Open, Save, the analysis buttons Time Course, Steady, Scan, History, Bifurcation, Calibrate, Validate, Pathway and Stochastic, and Preferences (editor font size, simulate examples on load).
+- **Menu bar.** File (New Project, Import File, Open from BioModels, Examples, Download as Antimony or SBML, Close Project), View (the analyses of the toolbar, Sliders, Light Theme), Run (Simulate Time Course, Compute Steady State, Run Parameter Scan, Run Current Panel, Cancel Run), Export (Antimony, SBML, SED-ML, COMBINE archive, Python script) and Help (Antimony Reference, About).
+- **Toolbar.** Under the menus: New, Open, Save, the analysis buttons Time Course, Steady, Stochastic, Scan, History, Bifurcation, Calibrate, Validate, Pathway, Analyze and Annotate, and Preferences (editor font size, simulate examples on load). The toolbar is the one place in the window to choose an analysis; the View menu mirrors it. In a narrow window the toolbar wraps to a second row.
 
 Below the toolbar the window keeps Iridium's three columns, left to right, for every analysis: control panel, model, output.
 
-- **Control panel (left).** The settings and run buttons of the analysis chosen on the toolbar: Time Course, Steady State, Parameter Scan, History, or a workspace (Bifurcation, Calibrate, Validate, Pathway, Stochastic).
+- **Control panel (left).** The settings and run buttons of the analysis chosen on the toolbar: Time Course, Steady State, Stochastic, Parameter Scan, History, or a workspace (Bifurcation, Calibrate, Validate, Pathway, Analyze, Annotate).
 - **Model (middle).** The **Model** tab with the Antimony editor and sliders. It stays in view whatever analysis is chosen. The assistant is the chat bar at the bottom.
-- **Output (right).** Results: **Plotting**, **Text View**, **3D** and **Steady State**, then one tab per workspace for its plot or report. The 3D view draws a time course or scan as lines; drag to rotate, scroll to zoom. Choosing an analysis on the toolbar brings its output tab to the front, and clicking an output tab switches the control panel to match.
+- **Output (right).** Results: **Plotting**, **Text View**, **3D** and **Steady State**. While a workspace is the chosen analysis, one more tab shows its plot or report. A workspace keeps its state and any running job when another analysis is chosen. The 3D view draws a time course or scan as lines; drag to rotate, scroll to zoom. Choosing an analysis on the toolbar brings its output tab to the front. Clicking an output tab does not change the analysis. When the model text changes after a run, its result stays in view with a note that it is out of date and the button that updates it. Loading an example, or restoring a run of another model from History, removes the results of the old model.
 
-Shortcuts (⌘ is Ctrl on Windows and Linux): ⌘↵ runs the current panel, ⌘. cancels, ⌘N new project, ⌘O import a file, ⌘S download as Antimony. In the editor, ⌘Z undoes and ⌘⇧Z or ⌘Y redoes.
+Shortcuts (⌘ is Ctrl on Windows and Linux): ⌘↵ runs the current panel (also a workspace), ⌘. cancels its run, ⌘N new project, ⌘O import a file, ⌘S download as Antimony. In the editor, ⌘Z undoes and ⌘⇧Z or ⌘Y redoes.
 
 ## Projects
 
@@ -23,10 +23,10 @@ With no project open, **My Projects** lists your projects to open, rename or del
 
 ## Simulating
 
-- **Time Course.** Start, end and number of points. **Always reset initial conditions** starts each run from the model's values.
+- **Time Course.** Start, end and number of points. **Always reset initial conditions** starts each run from the model's values. The time axis shows the unit of time when the model declares one (`unit time_unit = 60 second` gives "time (min)"). The value axis has no unit.
 - **Steady State.** Concentrations, eigenvalues, the Jacobian, scaled elasticities, and flux and concentration control coefficients. The 3D tab draws a control or Jacobian matrix as bars.
-- **Parameter Scan.** One parameter over a range (linear or log) or a list of numbers, as time courses or steady states.
-- **Sliders.** Add a slider for a parameter or initial value. Moving it re-runs the simulation. **Copy Slider Values to Model** writes the values into the model text.
+- **Parameter Scan.** One parameter over a range (linear or log) or a list of numbers, as time courses or steady states. Choosing a parameter sets the range from a tenth of its model value to ten times that value.
+- **Sliders.** Add a slider for a parameter or initial value. Moving it re-runs the simulation. **Copy Slider Values to Model** writes the values into the model text. SBML, SED-ML, COMBINE archive and Python exports carry the moved sliders' values, as the runs do; Antimony is the editor text.
 - **History.** Earlier runs. Choosing one restores its model text and result.
 
 Results can be saved as CSV (**Export CSV**) and the plot as PNG (**Export PNG**) or vector PDF (**Export PDF**), or copied with **Copy PNG**.
@@ -62,7 +62,7 @@ In the control panel, choose a parameter and a range, then **Run bifurcation**. 
 
 ## Assistant
 
-Built only with the default `assistant` feature. Choose a provider: Claude Code, Codex, an Anthropic or OpenAI-compatible API key, or a local server on 127.0.0.1. Hwacha asks before the first message to each provider in a session. A message sends the conversation and, if **Include current model** is ticked, the model text. API keys stay in memory.
+Built only with the default `assistant` feature. Choose a provider: Claude Code, Codex, an Anthropic or OpenAI-compatible API key, or a local server on 127.0.0.1 (Atomic Chat, Ollama, LM Studio, llama-server or vLLM on its usual port). If the local server asks for an API key, as Atomic Chat does, enter the key under the provider. Hwacha asks before the first message to each provider in a session. A message sends the conversation and, if **Include current model** is ticked, the model text. Each provider can run Hwacha's tools, which can also open your saved projects; the results go to the provider. The chat shows which tool runs. A model without tool support still answers, and the reply says that the tools were off. API keys stay in memory.
 
 A changed model comes back as a proposal with a diff and **Apply to model**. Nothing is applied by itself. **Max Effort** plans, checks and audits an answer in several provider calls.
 

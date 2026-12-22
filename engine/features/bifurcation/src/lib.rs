@@ -13,7 +13,7 @@ use bifurcata::runspec::RunSpec;
 use bifurcata::serialise::{run_to_json, RunMetadata, SerialiseOptions};
 use bifurcata::types::{BifurcationInfo, BifurcationKind, Branch, Classification, CurvePoint, StepResult, TerminationReason};
 use hwacha_engine::serde_json::{json, Value};
-use hwacha_engine::{assignment_rule_ids, Ctx, Error, Handler, RoadRunner};
+use hwacha_engine::{assignment_rule_ids, selector, Ctx, Error, Handler, RoadRunner};
 use std::cell::RefCell;
 
 pub fn handlers() -> Vec<(&'static str, Handler)> { vec![("bifurcation.run", run), ("bifurcation.setup", setup)] }
@@ -24,19 +24,19 @@ fn setup(ctx: &Ctx, _: &Value) -> Result<Value, Error> {
     ctx.with_model(|rr| {
         let rules = assignment_rule_ids(rr);
         let ids: Vec<String> = rr.global_parameter_ids().into_iter().chain(rr.boundary_ids()).filter(|p| !rules.contains(p) && !rr.rate_rule_ids().contains(p)).collect();
-        let params: Vec<Value> = ids.iter().map(|p| Ok(json!({"id": p, "value": rr.get_value(p)?}))).collect::<Result<_, String>>()?;
+        let params: Vec<Value> = ids.iter().map(|p| Ok(json!({"id": p, "value": rr.get_value(&selector(rr, p))?}))).collect::<Result<_, String>>()?;
         Ok(json!({"parameters": params, "species": rr.floating_ids(),
             "block": {"parameter": spec.parameter, "range": spec.range.map(|(a, b)| [a, b])}}))
     })
 }
 
 /// du/dt = F(u, λ) over a RoadRunner: u = independent states, λ = the one active parameter.
-struct Model { rr: RefCell<RoadRunner>, param: String, set: Vec<String>, rate: Vec<String>, names: Vec<String>, out: Vec<String> }
+struct Model { rr: RefCell<RoadRunner>, param: String, key: String, set: Vec<String>, rate: Vec<String>, names: Vec<String>, out: Vec<String> }
 
 impl Model {
     fn put(&self, u: &[f64], lambda: f64) -> Result<(), String> {
         let mut rr = self.rr.borrow_mut();
-        rr.set_value(&self.param, lambda)?; // first: a conserved total sets the dependents
+        rr.set_value(&self.key, lambda)?; // first: a conserved total sets the dependents
         self.set.iter().zip(u).try_for_each(|(s, &v)| rr.set_value(s, v))
     }
     /// Every variable (floating species concentrations, rate-rule values) at (u, λ).
@@ -130,7 +130,8 @@ fn run(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     if !rr.global_parameter_ids().contains(&param) && !rr.boundary_ids().contains(&param) {
         return Err(Error::value(format!("The model has no parameter '{param}' (names are case-sensitive).")));
     }
-    let start = rr.get_value(&param)?;
+    let key = selector(&rr, &param);
+    let start = rr.get_value(&key)?;
     if !(lo..=hi).contains(&start) {
         return Err(Error::value(format!("The run starts at the model's value {param} = {start}, which is outside the range [{lo}, {hi}]. Widen the range or change {param} in the model.")));
     }
@@ -142,7 +143,7 @@ fn run(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     let set: Vec<String> = names.iter().map(|s| fl(s, "[S]")).collect();
     let rate: Vec<String> = names.iter().map(|s| fl(s, "[S]'")).collect();
     let u0 = rr.values(&set)?;
-    let model = Model { rr: RefCell::new(rr), param: param.clone(), set, rate, names, out: species.iter().map(|s| fl(s, "[S]")).collect() };
+    let model = Model { rr: RefCell::new(rr), param: param.clone(), key, set, rate, names, out: species.iter().map(|s| fl(s, "[S]")).collect() };
 
     if let Some(c) = find_hidden_conservation(&model, &u0, &[start]) {
         let big = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -154,7 +155,10 @@ fn run(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     spec.apply_to(&mut options);
     (options.parameter_min, options.parameter_max) = (lo, hi);
     if let Some(n) = p["maxPoints"].as_u64() { options.max_points = n.max(2) as usize; }
-    if let Some(s) = num(p, "maxStep")? { options.max_step = s; options.initial_step = options.initial_step.min(s); }
+    if let Some(s) = num(p, "maxStep")? {
+        if s <= 0.0 { return Err(Error::value("maxStep must be positive.")); }
+        options.max_step = s; options.initial_step = options.initial_step.min(s);
+    }
     let curve = EquilibriumCurve::new(&model, &[start], 0, &options).map_err(|e| Error::value(e.to_string()))?;
 
     let mut branches: Vec<Branch> = Vec::new();

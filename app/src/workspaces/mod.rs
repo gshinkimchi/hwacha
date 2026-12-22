@@ -1,7 +1,7 @@
 //! Workspaces: analyses beside the built-in ones (Bifurcation, Calibrate, Validate, Pathway, Interaction).
 //!
 //! The window keeps Iridium's left-to-right workflow for every analysis: control panel, Model
-//! editor, output. A workspace is picked on the toolbar (or by its output tab); its
+//! editor, output. A workspace is picked on the toolbar; its
 //! [`Workspace::controls`] draw in the left control panel and its [`Workspace::output`] in its
 //! tab on the right. Both share the workspace's one state, and `controls` runs first each frame.
 //!
@@ -92,6 +92,14 @@ pub trait Workspace {
     fn bridge_cancel(&mut self) {}
     /// Back to the state an opened project saved; None: the project has none (start fresh).
     fn restore(&mut self, _state: Option<&Value>) {}
+    /// Another model took the place of this one (an example, a run from History): drop the old one's results.
+    fn clear_results(&mut self) {}
+    /// It has a Run button for ⌘↵ (which goes through [`crate::jobs::run_clicked`]).
+    fn can_run(&self) -> bool { true }
+    /// A run that [`Workspace::stop`] can end is going, also while the workspace is out of view.
+    fn running(&mut self) -> bool { false }
+    /// End that run (⌘.).
+    fn stop(&mut self) { self.bridge_cancel(); }
 }
 
 /// Every workspace the app shows, in toolbar and tab order. One line per workspace.
@@ -163,6 +171,13 @@ impl AppCtx<'_> {
     pub fn error(&self, text: impl Into<String>) {
         Toast::new("Error").tone(BadgeTone::Danger).description(text).persistent().show(&self.runner.egui)
     }
+}
+
+/// One line above a result when the model text is no longer the one it was made from.
+pub(crate) fn stale_note(ui: &mut egui::Ui, stale: bool, button: &str) {
+    if !stale { return; }
+    let color = Theme::current(ui.ctx()).palette.warning;
+    ui.add(egui::Label::new(egui::RichText::new(format!("The model changed after this run. Press {button} to update.")).color(color)).truncate());
 }
 
 /// One plotted series for [`plot`].
@@ -360,14 +375,22 @@ fn minor_parts(step: f64, px: f64) -> Option<i64> {
     [5i64, 4, 2, 3].into_iter().find(|&k| round(step / k as f64) && step / k as f64 * px >= 8.0)
 }
 
-/// A tick number with as many decimals as the axis's true major step (see [`grid_spacer`]).
+/// A tick number with as many decimals as the axis's true major step (see [`grid_spacer`]); below 1e-3 with a step that
+/// needs more than 4 decimals, the same digits as a power of ten (a model in M with nanomolar species).
 fn tick_text(mark: egui_plot::GridMark, major: &std::sync::atomic::AtomicU64) -> String {
-    let step = f64::from_bits(major.load(std::sync::atomic::Ordering::Relaxed));
+    tick_num(mark.value, f64::from_bits(major.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// [`tick_text`] for a value and its axis's step.
+pub(crate) fn tick_num(v: f64, step: f64) -> String {
     // the fewest that write the step exactly: 0.1, 0.2, 0.5 -> 1, 0.25 -> 2, 2.5 -> 1, 2 -> 0
     let decimals = if step > 0.0 && step.is_finite() {
-        (0..=12).find(|&d| { let x = step * 10f64.powi(d); (x - x.round()).abs() < 1e-6 * x.max(1.0) }).unwrap_or(12) as usize
+        (0..=300).find(|&d| { let x = step * 10f64.powi(d); x > 0.5 && (x - x.round()).abs() < 1e-6 * x }).unwrap_or(12) as usize
     } else { 0 };
-    egui::emath::format_with_decimals_in_range(mark.value, decimals..=decimals)
+    if decimals > 4 && v.abs() < step * 1e-3 { return "0".into(); }
+    if decimals > 4 && v.abs() < 1e-3 { return format!("{v:.*e}", (decimals as i32 + (v.abs() * (1.0 + 1e-9)).log10().floor() as i32).max(0) as usize); }
+    let decimals = decimals.min(15);
+    egui::emath::format_with_decimals_in_range(v, decimals..=decimals)
 }
 
 /// A log10 axis's grid marks, in log10 units (what the plot draws): major lines at powers of 10 (every decade, or every
@@ -490,4 +513,18 @@ pub fn num(v: f64) -> String {
     if !v.is_finite() { return v.to_string(); }
     let a = v.abs();
     if a != 0.0 && !(1e-4..1e6).contains(&a) { format!("{v:.5e}") } else { format!("{}", (v * 1e6).round() / 1e6) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plot of nanomolar values in M, or of a narrow range, keeps numbers that differ from tick to tick.
+    #[test]
+    fn small_ticks_keep_their_value() {
+        let t = tick_num;
+        assert_eq!((t(2e-9, 1e-9), t(1.5e-8, 5e-9), t(1e-15, 1e-15), t(0.0, 1e-9)), ("2e-9".into(), "1.5e-8".into(), "1e-15".into(), "0".into()));
+        assert_eq!((t(0.500000002, 1e-9), t(0.25, 0.25), t(-20.0, 20.0), t(0.0005, 0.0005)), ("0.500000002".into(), "0.25".into(), "-20".into(), "0.0005".into()));
+        assert_eq!((t(0.0, 0.1), t(3.0, 1.0)), ("0.0".into(), "3".into()));
+    }
 }

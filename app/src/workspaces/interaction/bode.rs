@@ -237,6 +237,7 @@ impl BodePanel {
     }
 
     pub(super) fn bridge_stop(&mut self) { self.job = None; }
+    pub(super) fn running(&self) -> bool { self.job.is_some() }
 
     pub(super) fn controls(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         self.poll(ui.ctx().cumulative_frame_nr());
@@ -346,7 +347,6 @@ impl BodePanel {
 
         ui.add_space(6.0);
         let request = settings.request(choices, ctx);
-        let running = self.job.is_some();
         if let Err(message) = &request {
             ui.label(
                 RichText::new(*message)
@@ -354,28 +354,30 @@ impl BodePanel {
                     .color(ctx.theme().palette.text_muted),
             );
         }
-        if ui
-            .add(
+        if self.job.is_some() {
+            if crate::jobs::stop_clicked(&ui.add(Button::new("Stop").accent(Accent::Red).full_width())) {
+                self.job = None;
+            }
+            ui.spinner();
+        } else if crate::jobs::run_clicked(
+            &ui.add(
                 Button::new("Compute")
                     .accent(Accent::Green)
                     .full_width()
-                    .enabled(request.is_ok() && !running),
-            )
-            .clicked()
+                    .enabled(request.is_ok()),
+            ),
+        )
             && let Ok((inputs, request)) = request
         {
             let source = self.source.clone();
             let layout = settings.layout;
             self.start(ctx, source, layout, inputs, request);
         }
-        if running {
-            ui.spinner();
-        }
     }
 
     fn start(&mut self, ctx: &AppCtx, source: String, layout: Layout, inputs: Vec<String>, request: BodeRequest) {
         self.error = None;
-        self.job = Some(ctx.runner.spawn(move |_| compute(&source, inputs, request, layout)));
+        self.job = Some(ctx.runner.spawn(move |c| compute(&source, inputs, request, layout, c)));
     }
 
     pub(super) fn output(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
@@ -541,6 +543,7 @@ fn compute(
     inputs: Vec<String>,
     mut request: BodeRequest,
     layout: Layout,
+    ctx: &hwacha_engine::Ctx,
 ) -> Result<Figure, Error> {
     if inputs.is_empty() {
         return Err(Error::value("Choose at least one input."));
@@ -552,6 +555,9 @@ fn compute(
         inputs
             .iter()
             .map(|name| {
+                if ctx.cancelled() {
+                    return Err(Error::runtime("Stopped."));
+                }
                 request.input.clone_from(name);
                 session.bode(Some(source), request)
             })

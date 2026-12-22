@@ -963,3 +963,155 @@ fn new_run_autoscales_after_zoom() {
     assert!(view(&h)[1] > 90.0 && view(&h)[0] < 0.0, "Reset view fits the data: {:?}", view(&h));
 }
 
+/// Choosing an analysis brings its result to the front, from whichever tab was there; Text View and 3D show
+/// a scan or a time course too, so they stay. An empty tab names the button of the panel in use.
+#[test]
+fn choosing_an_analysis_shows_its_result_tab() {
+    let mut h = harness("choose", false);
+    settle(&mut h);
+    let pick = |h: &mut Harness<'_, HwachaApp>, l: &str| { h.get_by_role_and_label(egui::accesskit::Role::Button, l).click(); h.run_steps(4); };
+    pick(&mut h, "Steady");
+    assert!(h.state().shows(Tab::Steady));
+    pick(&mut h, "Scan");
+    assert!(h.state().shows(Tab::Plot));
+    assert!(h.query_by_label_contains("Press Run Scan").is_some());
+    h.state_mut().show_tab(Tab::Text);
+    pick(&mut h, "Time Course");
+    assert!(h.state().shows(Tab::Text));
+    assert!(h.query_by_label_contains("Press Simulate").is_some());
+    pick(&mut h, "Bifurcation");
+    pick(&mut h, "Plotting");
+    assert!(h.query_by_label_contains("(⌘↵)").is_none(), "⌘↵ runs Bifurcation here, not a time course");
+}
+
+/// History can bring back a run of another model: the results of the model it replaces go with it.
+#[test]
+fn history_drops_the_other_models_results() {
+    let mut h = harness("history-other-model", false);
+    settle(&mut h);
+    h.state_mut().set_editor_text("-> A; 2\nA -> ; k*A\nk = 0.5\nA = 10\n");
+    settle(&mut h);
+    h.state_mut().run_task(Task::TimeCourse);
+    settle(&mut h);
+    h.state_mut().set_editor_text("-> C; 3\nC -> ; k*C\nk = 0.5\nC = 10\n");
+    settle(&mut h);
+    h.state_mut().run_task(Task::Steady);
+    settle(&mut h);
+    assert!(h.state().steady_state().is_some());
+    h.get_by_label("History").click();
+    h.run_steps(4);
+    h.query_all_by_label_contains("Time Course, ODE").next().unwrap().click();
+    settle(&mut h);
+    assert!(h.state().editor_text().contains("-> A"));
+    assert!(h.state().steady_state().is_none(), "the steady state of the other model is still shown");
+}
+
+/// A result made before a model edit says so, on every tab that shows it, until the next run.
+#[test]
+fn results_say_when_the_model_changed() {
+    let mut h = harness("stale", false);
+    settle(&mut h);
+    h.state_mut().set_editor_text("-> A; 2\nA -> ; k*A\nk = 0.5\nA = 10\n");
+    settle(&mut h);
+    for t in [Task::Steady, Task::TimeCourse] { h.state_mut().run_task(t); settle(&mut h); }
+    let stale = |h: &Harness<'_, HwachaApp>| h.query_by_label_contains("The model changed after this run").is_some();
+    assert!(!stale(&h));
+    h.state_mut().set_editor_text("-> A; 2\nA -> ; k*A\nk = 0.9\nA = 10\n");
+    settle(&mut h);
+    for t in [Tab::Plot, Tab::Text, Tab::Plot3d, Tab::Steady] {
+        h.state_mut().show_tab(t);
+        h.run_steps(4);
+        assert!(stale(&h), "{t:?} shows the old model's result as current");
+    }
+    h.state_mut().run_task(Task::TimeCourse);
+    settle(&mut h);
+    assert!(h.state().shows(Tab::Plot) && !stale(&h));
+}
+
+/// The decimal places never turn a small concentration into 0.
+#[test]
+fn steady_tables_keep_small_values() {
+    let mut h = harness("small", false);
+    settle(&mut h);
+    h.state_mut().set_editor_text("-> A; 2e-7\nA -> ; k*A\nk = 0.5\nA = 0\n");
+    settle(&mut h);
+    h.state_mut().run_task(Task::Steady);
+    settle(&mut h);
+    assert!(h.query_by_label("4.0000e-7").is_some());
+}
+
+/// A scan starts around the model's own value of the parameter it varies, not on a fixed 0.1 to 1.
+#[test]
+fn scan_range_follows_the_parameter() {
+    let mut h = harness("scan-range", false);
+    settle(&mut h);
+    h.state_mut().set_editor_text("-> A; v\nA -> ; k*A\nv = 50\nk = 0.002\nA = 10\n");
+    settle(&mut h);
+    let scan = |h: &mut Harness<'_, HwachaApp>| { let s = &h.state_mut().project_mut().unwrap().scan; (s.parameter.clone(), s.min, s.max) };
+    assert_eq!(scan(&mut h), ("v".into(), 5.0, 500.0));
+    // a new model value moves an untouched range, but never one the user set
+    h.state_mut().set_editor_text("-> A; v\nA -> ; k*A\nv = 5\nk = 0.002\nA = 10\n");
+    settle(&mut h);
+    assert_eq!(scan(&mut h), ("v".into(), 0.5, 50.0));
+    h.state_mut().project_mut().unwrap().scan.max = 8.0;
+    h.state_mut().set_editor_text("-> A; v\nA -> ; k*A\nv = 6\nk = 0.002\nA = 10\n");
+    settle(&mut h);
+    assert_eq!(scan(&mut h), ("v".into(), 0.5, 8.0));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan").click();
+    h.run_steps(4);
+    h.query_all_by_label("Varying Parameter").last().unwrap().click();
+    h.run_steps(4);
+    h.get_by_label("k").click();
+    h.run_steps(4);
+    let (name, lo, hi) = scan(&mut h);
+    assert!(name == "k" && (lo - 0.0002).abs() < 1e-9 && (hi - 0.02).abs() < 1e-9, "{name}: {lo} to {hi}");
+}
+
+/// The slider panel fits the Model pane of the smallest window: the filter has room to type in and nothing is cut off.
+#[test]
+fn sliders_fit_a_narrow_pane() {
+    let mut h = Harness::builder().with_size(egui::vec2(960.0, 600.0)).with_pixels_per_point(1.0)
+        .build_ui_state(|ui, app: &mut HwachaApp| app.show(ui), HwachaApp::new(egui::Context::default(), Some(data_dir("narrow"))));
+    settle(&mut h);
+    h.get_by_label("Show sliders").click();
+    h.run_steps(2);
+    h.get_by_label("Add All").click();
+    h.run_steps(4);
+    let left = h.get_by_label("Model").rect().min.x;
+    assert!(h.get_by_label("Filter sliders").rect().width() > 100.0);
+    assert!(h.query_all_by_label("Value").chain(h.query_all_by_label("k1")).all(|n| n.rect().min.x > left), "cut off at the left");
+    // a model error keeps clear of the sliders below it, and its status line of the items at the right
+    h.state_mut().set_editor_text("A -> B; k*A\nA = = 1");
+    settle(&mut h);
+    let title = h.query_all_by_label("Model error on line 2").next().unwrap().rect();
+    assert!(title.max.y < h.get_by_label("Filter sliders").rect().min.y, "{title:?}");
+    assert!(h.get_by_label_contains("Model Error: ").rect().max.x < h.get_by_label("Nitro").rect().min.x);
+}
+
+/// A model that fits in its pane does not scroll away, and another model opens at line 1.
+#[test]
+fn editor_scrolls_only_long_models() {
+    let mut h = harness("editor-scroll", false);
+    settle(&mut h);
+    h.set_size(egui::vec2(1100.0, 620.0));
+    let wheel = |h: &mut Harness<'_, HwachaApp>, delta: f32| {
+        let at = h.get_by_label("Antimony model").rect().left_top() + egui::vec2(150.0, 60.0);
+        h.event(egui::Event::PointerMoved(at.max(egui::pos2(0.0, 200.0))));
+        h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, delta), phase: egui::TouchPhase::Move,
+                                          source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE });
+        h.run_steps(30);
+    };
+    let top = |h: &Harness<'_, HwachaApp>| h.get_by_label("Antimony model").rect().top();
+    h.state_mut().set_editor_text("S1 -> S2; k1*S1\nk1 = 0.1; S1 = 10; S2 = 0\n");
+    settle(&mut h);
+    let line1 = top(&h);
+    wheel(&mut h, -200.0);
+    assert_eq!(top(&h), line1, "a short model scrolled");
+    h.state_mut().set_editor_text(&format!("S1 -> S2; k1*S1\nk1 = 0.1; S1 = 10; S2 = 0\n{}", "// note\n".repeat(200)));
+    settle(&mut h);
+    wheel(&mut h, -200.0);
+    assert!(top(&h) < line1 - 100.0, "a long model must scroll");
+    h.state_mut().load_example("Feedback Oscillator Model");
+    settle(&mut h);
+    assert!(top(&h) >= line1, "another model opens at line 1"); // below the Undo hint
+}

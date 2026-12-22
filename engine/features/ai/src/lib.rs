@@ -5,16 +5,18 @@
 //! - `ai.layla_install` {} -> progress {done,total} -> {layla, cancelled?}  (downloads ~840 MB; user-initiated only)
 //! - `ai.router_test` {router:{provider:"layla"|"jev",key?}} -> {ok,provider,ms?,p?,error?}
 //! - `ai.chat` {provider, messages, context, apiKey?, model?, baseUrl?, conversationId?, session?, allowEdits?,
-//!   router?, maxEffort?, loadedSkills?} -> progress {router}, {phase}, {delta}
+//!   router?, maxEffort?, loadedSkills?} -> progress {router}, {phase}, {tool}, {delta}
 //!   -> {text, proposals, provider, skills, session?, cancelled?}
 //!
 //! Providers: the Claude Code and Codex CLIs (run in a temporary project directory holding `model.ant`,
 //! `CONTEXT.md` and the bundled Skills under `skills/`, killed on cancel), the Anthropic Messages API and
 //! OpenAI-compatible chat completions (server-sent events over ureq + rustls), and local OpenAI-compatible
-//! servers on 127.0.0.1. Additive: `baseUrl` also overrides the Anthropic endpoint (proxies).
+//! servers on 127.0.0.1. The HTTP providers get the same Hwacha tools as the CLIs (`tools`: this process is the
+//! MCP client and runs the calls). Additive: `baseUrl` also overrides the Anthropic endpoint (proxies).
 //! AI output never applies itself: fenced Antimony blocks and edits to `model.ant` come back as proposals.
 //! API keys live only in the payload and the request header: never logged, written or put on a command line.
 mod router;
+mod tools;
 mod workflow;
 
 use hwacha_engine::serde_json::{self, json, Value};
@@ -25,6 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 use std::{env, fs, thread};
+use tools::{Reply, Tools};
 
 include!(concat!(env!("OUT_DIR"), "/assistant.rs"));
 
@@ -59,14 +62,18 @@ const CLI_PROVIDERS: [&str; 2] = ["claude-code", "codex"];
 const CLI_CONTEXT: &str = "You are running inside a temporary project directory. `model.ant` holds the current model (Antimony) and \
 `CONTEXT.md` holds the calibration, validation and pathway context computed by Hwacha. Read both before you answer. \
 Hwacha's own tools are the `hwacha` MCP server, rooted at this directory: load the model with load_model {\"path\": \"model.ant\"} \
-(again after model.ant changes), then simulate, steady_state, mca, parameter_scan, bifurcation_run, validate, fit or export; \
-use them instead of guessing numbers. They never change the user's model (edits are proposals) and never overwrite a file. \
+(again after model.ant changes), then ";
+const HTTP_CONTEXT: &str = "You can call Hwacha's own tools. The current model, when there is one, is already loaded, and is also the file \
+`model.ant` (load it again with load_model {\"path\": \"model.ant\"}). To test a change, load the changed Antimony text with load_model. Then ";
+const TOOL_RULES: &str = "simulate, steady_state, mca, parameter_scan, bifurcation_run, validate, fit or export; \
+use the tools instead of guessing numbers. What they return was computed by Hwacha. They never change the user's model (edits are \
+proposals) and never overwrite a file. \
 Figures: make every diagram or plot a PNG with export_png (kind plot for curves and scans, with x and series for data you \
 computed; kind pathway for the reaction network; kind bifurcation for any bifurcation diagram, instead of redrawing \
 bifurcation_run results with kind plot) at a new path `figures/<short-name>.png`, then show it in your reply as \
 ![caption](<the absolute path it returns>). ";
 
-/// Hwacha MCP tools the CLI agents may call without asking: they compute, read under the root, return proposals,
+/// Hwacha MCP tools the assistant may call without asking: they compute, read under the root, return proposals,
 /// or write only new files under it (`hwacha mcp --safe` refuses to overwrite). Left out (the server hides them with --safe):
 /// save_project (writes the app's project store; with id it replaces a saved model outside the proposal flow) and
 /// calib_import_petab (reads any path on disk, past the root).
@@ -85,7 +92,7 @@ const CLI_EDITS: &str = "When asked for a change, edit `model.ant` in place, in 
 const ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 const OPENAI_BASE: &str = "https://api.openai.com/v1";
-const LOCAL_PORTS: [(u16, &str); 4] = [(11434, "Ollama"), (1234, "LM Studio"), (8080, "llama-server"), (8000, "vLLM")];
+const LOCAL_PORTS: [(u16, &str); 5] = [(1337, "Atomic Chat"), (11434, "Ollama"), (1234, "LM Studio"), (8080, "llama-server"), (8000, "vLLM")];
 const CONTEXT_LIMIT: usize = 160_000;
 const HISTORY_LIMIT: usize = 36;
 
@@ -166,29 +173,52 @@ fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into()
 }
 
-/// OpenAI-compatible servers on 127.0.0.1, probed in parallel: [{label, endpoint, models}].
-fn scan_local() -> Vec<Value> {
+/// The local ports looked at, as the messages name them.
+fn local_ports() -> String { LOCAL_PORTS.map(|(port, label)| format!("{port} ({label})")).join(", ") }
+
+/// One OpenAI-compatible server: {label, endpoint, models, needsKey}. The key goes only to a server that refused the
+/// request without it; `needsKey` with no models: it still wants one.
+fn probe(label: &str, endpoint: &str, key: Option<&str>) -> Option<Value> {
+    let get = |key: Option<&str>| {
+        let r = agent(Duration::from_millis(600)).get(&format!("{endpoint}/models"));
+        match key { Some(k) => r.header("authorization", format!("Bearer {k}")), None => r }.call().ok()
+    };
+    let locked = |s: u16| s == 401 || s == 403;
+    let mut resp = get(None)?;
+    let needs = locked(resp.status().as_u16());
+    if needs && key.is_some() { resp = get(key)?; }
+    if locked(resp.status().as_u16()) { return Some(json!({"label": label, "endpoint": endpoint, "models": [], "needsKey": true})); }
+    if !resp.status().is_success() { return None; }
+    let v: Value = serde_json::from_str(&resp.body_mut().read_to_string().ok()?).ok()?;
+    let mut models: Vec<&str> = v["data"].as_array()?.iter().filter_map(|m| m["id"].as_str()).collect();
+    models.sort();
+    models.dedup();
+    Some(json!({"label": label, "endpoint": endpoint, "models": models, "needsKey": needs}))
+}
+
+/// The servers on 127.0.0.1, probed in parallel.
+fn scan_local(key: Option<&str>) -> Vec<Value> {
     thread::scope(|s| {
-        let probes: Vec<_> = LOCAL_PORTS.iter().map(|&(port, label)| s.spawn(move || {
-            let endpoint = format!("http://127.0.0.1:{port}/v1");
-            let mut resp = agent(Duration::from_millis(600)).get(&format!("{endpoint}/models")).call().ok()?;
-            if !resp.status().is_success() { return None; }
-            let v: Value = serde_json::from_str(&resp.body_mut().read_to_string().ok()?).ok()?;
-            let mut models: Vec<&str> = v["data"].as_array()?.iter().filter_map(|m| m["id"].as_str()).collect();
-            models.sort();
-            models.dedup();
-            Some(json!({"label": label, "endpoint": endpoint, "models": models}))
-        })).collect();
+        let probes: Vec<_> = LOCAL_PORTS.iter().map(|&(port, label)| s.spawn(move || probe(label, &format!("http://127.0.0.1:{port}/v1"), key))).collect();
         probes.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     })
+}
+
+/// The server a local chat goes to: the one that has `model`; with no model chosen, the first that has any.
+fn pick_server<'a>(servers: &'a [Value], base: Option<&str>, model: Option<&str>) -> Option<&'a Value> {
+    servers.iter().filter(|s| base.is_none_or(|b| s["endpoint"] == b))
+        .find(|s| s["models"].as_array().is_some_and(|m| model.map_or(!m.is_empty(), |model| m.iter().any(|x| x == model))))
 }
 
 /// The provider list in detection order; the default is the first available.
 fn provider_list(claude: Option<PathBuf>, codex: Option<PathBuf>, key: bool, local: Vec<Value>) -> Value {
     let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
-    let local_detail = if local.is_empty() { "No server on 127.0.0.1 ports 11434, 1234, 8080, 8000.".to_string() } else {
-        local.iter().map(|s| format!("{} at {} ({} models)", s["label"].as_str().unwrap_or(""), s["endpoint"].as_str().unwrap_or(""),
-                                     s["models"].as_array().map_or(0, Vec::len))).collect::<Vec<_>>().join("; ")
+    let local_detail = if local.is_empty() { format!("No server on 127.0.0.1. Ports looked at: {}.", local_ports()) } else {
+        local.iter().map(|s| {
+            let n = s["models"].as_array().map_or(0, Vec::len);
+            let state = if n == 0 && s["needsKey"] == true { "needs its API key".into() } else { format!("{n} model{}", if n == 1 { "" } else { "s" }) };
+            format!("{} at {} ({state})", s["label"].as_str().unwrap_or(""), s["endpoint"].as_str().unwrap_or(""))
+        }).collect::<Vec<_>>().join("; ")
     };
     let out = json!([
         {"id": "claude-code", "name": "Claude Code", "available": claude.is_some(), "path": path(&claude),
@@ -202,7 +232,7 @@ fn provider_list(claude: Option<PathBuf>, codex: Option<PathBuf>, key: bool, loc
                    else { "Needs an Anthropic API key.".into() }},
         {"id": "openai-key", "name": "OpenAI-compatible API", "available": key,
          "detail": if key { "OpenAI or a compatible base URL. Key stays in memory only." } else { "Needs an API key." }},
-        {"id": "local", "name": "Local server", "available": !local.is_empty(), "detail": local_detail, "servers": local},
+        {"id": "local", "name": "Local server", "available": pick_server(&local, None, None).is_some(), "detail": local_detail, "servers": local},
     ]);
     let default = out.as_array().unwrap().iter().find(|p| p["available"] == true).map(|p| p["id"].clone());
     json!({"providers": out, "default": default})
@@ -211,7 +241,7 @@ fn provider_list(claude: Option<PathBuf>, codex: Option<PathBuf>, key: bool, loc
 fn has_key(p: &Value) -> bool { p["apiKey"].as_str().is_some_and(|k| !k.is_empty()) }
 
 fn providers(_: &Ctx, p: &Value) -> Result<Value, Error> {
-    let local = if p["scanLocal"] != false { scan_local() } else { vec![] };
+    let local = if p["scanLocal"] != false { scan_local(p["localKey"].as_str().filter(|k| !k.is_empty())) } else { vec![] };
     Ok(provider_list(find_cli("claude"), find_cli("codex"), has_key(p), local))
 }
 
@@ -338,7 +368,7 @@ impl Drop for Workdir {
 type Lines = Receiver<Result<String, String>>;
 
 /// Feed `on` until the sender hangs up; returns Ok(true) when the turn was cancelled first.
-fn pump(ctx: &Ctx, rx: &Lines, mut on: impl FnMut(String) -> Result<(), Error>) -> Result<bool, Error> {
+fn pump<T>(ctx: &Ctx, rx: &Receiver<Result<T, String>>, mut on: impl FnMut(T) -> Result<(), Error>) -> Result<bool, Error> {
     loop {
         if ctx.cancelled() { return Ok(true); }
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -388,25 +418,9 @@ pub fn sse_events(r: impl BufRead) -> impl Iterator<Item = std::io::Result<Value
     })
 }
 
-fn anthropic_text(ev: &Value) -> Result<Option<String>, String> {
-    if ev["type"] == "error" {
-        return Err(ev["error"]["message"].as_str().unwrap_or("Anthropic stream error.").to_string());
-    }
-    let d = &ev["delta"];
-    Ok((ev["type"] == "content_block_delta" && d["type"] == "text_delta")
-        .then(|| d["text"].as_str().unwrap_or("").to_string()).filter(|t| !t.is_empty()))
-}
-
-fn openai_text(ev: &Value) -> Result<Option<String>, String> {
-    if ev["error"].is_object() {
-        return Err(ev["error"]["message"].as_str().unwrap_or("The API reported a stream error.").to_string());
-    }
-    Ok(ev["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()).map(String::from))
-}
-
-/// POST `body`, stream the SSE reply through `text_of`, emit text; errors carry the provider's message.
+/// POST `body` and hand each SSE event of the reply to `on`; errors carry the provider's message. Ok(true): cancelled.
 fn stream_http(ctx: &Ctx, label: &'static str, url: String, headers: Vec<(&'static str, String)>, body: Value,
-               text_of: fn(&Value) -> Result<Option<String>, String>, emit: &mut dyn FnMut(&str)) -> Result<(), Error> {
+               on: impl FnMut(Value) -> Result<(), Error>) -> Result<bool, Error> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let run = || -> Result<(), String> {
@@ -423,23 +437,94 @@ fn stream_http(ctx: &Ctx, label: &'static str, url: String, headers: Vec<(&'stat
             }
             for ev in sse_events(BufReader::new(resp.into_body().into_reader())) {
                 let ev = ev.map_err(|e| format!("{label} stream failed: {e}"))?;
-                if let Some(t) = text_of(&ev)? {
-                    if tx.send(Ok(t)).is_err() { return Ok(()); } // the turn ended: drop the connection
-                }
+                if tx.send(Ok(ev)).is_err() { return Ok(()); } // the turn ended: drop the connection
             }
             Ok(())
         };
         if let Err(e) = run() { let _ = tx.send(Err(e)); }
     });
-    let mut had = false;
-    let cancelled = pump(ctx, &rx, |t| { had = true; emit(&t); Ok(()) })?;
-    if !had && !cancelled { return Err(no_reply("The assistant returned no message.")); }
-    Ok(())
+    pump(ctx, &rx, on)
 }
 
-fn system_with_context(ctx: &Ctx, p: &Value) -> String {
+/// Rounds of tool calls in one turn; after the last the model must answer with what it has.
+const TOOL_ROUNDS: usize = 40;
+
+/// Said in the reply itself, so numbers the model could not compute are not taken for results.
+fn no_tools(why: &str) -> String { format!("*Hwacha's tools are off for this reply, so nothing in it was simulated. {why}*\n\n") }
+
+struct Api { anthropic: bool, label: &'static str, url: String, headers: Vec<(&'static str, String)>, model: String }
+
+impl Api {
+    fn body(&self, system: &str, history: &[Value], tools: Option<&Tools>, last: bool) -> Value {
+        let mut b = if self.anthropic {
+            // cached: each round of tool calls sends the prompt and the tool list again
+            json!({"model": self.model, "max_tokens": 32000, "stream": true, "system": system, "messages": history, "cache_control": {"type": "ephemeral"}})
+        } else {
+            let mut msgs = vec![json!({"role": "system", "content": system})];
+            msgs.extend_from_slice(history);
+            json!({"model": self.model, "messages": msgs, "stream": true})
+        };
+        if let Some(t) = tools {
+            b["tools"] = t.defs.iter().map(|d| if self.anthropic {
+                json!({"name": d["name"], "description": d["description"], "input_schema": d["inputSchema"]})
+            } else {
+                json!({"type": "function", "function": {"name": d["name"], "description": d["description"], "parameters": d["inputSchema"]}})
+            }).collect();
+            if last { b["tool_choice"] = if self.anthropic { json!({"type": "none"}) } else { json!("none") }; }
+        }
+        b
+    }
+}
+
+/// One turn with an HTTP provider: stream the reply, run the tools it calls, send the results back, until it answers.
+fn chat_http(ctx: &Ctx, p: &Value, api: &Api, emit: &mut dyn FnMut(&str), skill_text: &str) -> Result<(), Error> {
+    let mut history = api_history(p, skill_text)?.as_array().cloned().unwrap_or_default();
+    // a Max Effort stage reasons only about what it is given
+    let mut tools = if p["_noTools"] == true || cfg!(test) { None } else { // this crate's test executable is no server
+        Tools::start(ctx, p).map_err(|e| if !ctx.cancelled() { emit(&no_tools(&e.message)) }).ok()
+    };
+    // once per turn: thinking blocks sent back are tied to the prompt they were written under, and so is the cache
+    let mut system = system_with_context(ctx, p, tools.is_some());
+    let (mut said, mut round) = (false, 0);
+    loop {
+        if ctx.cancelled() { return Ok(()); }
+        let (mut reply, mut fresh) = (Reply::default(), true);
+        let body = api.body(&system, &history, tools.as_ref(), round == TOOL_ROUNDS);
+        let r = stream_http(ctx, api.label, api.url.clone(), api.headers.clone(), body, |ev| {
+            let t = if api.anthropic { reply.anthropic(&ev) } else { reply.openai(&ev) }.map_err(Error::runtime)?;
+            if let Some(t) = t {
+                if said && std::mem::take(&mut fresh) { emit("\n\n"); } // what it says after a tool call is a new paragraph
+                (said, fresh) = (true, false);
+                emit(&t);
+            }
+            Ok(())
+        });
+        match r {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            // no tool support (Ollama, llama-server, vLLM, OpenRouter each word it their own way), or a context too small for the list
+            Err(e) if round == 0 && !said && tools.is_some()
+                && ["tool", "context"].iter().any(|w| e.message.to_lowercase().contains(w)) => {
+                tools = None;
+                system = system_with_context(ctx, p, false);
+                emit(&no_tools(&format!("The server or model did not accept them: {}", e.message)));
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        let (message, calls) = reply.finish()?;
+        let Some(t) = tools.as_mut().filter(|_| !calls.is_empty() && round < TOOL_ROUNDS) else { break };
+        history.push(message);
+        history.extend(t.run(ctx, api.anthropic, &calls)?);
+        round = if t.repeats >= 3 { TOOL_ROUNDS } else { round + 1 }; // it is stuck: one last reply, without tools
+    }
+    if said { Ok(()) } else { Err(no_reply("The assistant returned no message.")) }
+}
+
+fn system_with_context(ctx: &Ctx, p: &Value, tools: bool) -> String {
     let ant = antimony(ctx, p);
-    let mut s = assistant_system(false);
+    let mut s = assistant_system(tools);
+    if tools { s += &format!("\n\n{HTTP_CONTEXT}{TOOL_RULES}{CLI_READONLY}"); }
     if !ant.is_empty() { s += &format!("\n\nCurrent model (Antimony):\n```antimony\n{}\n```", head(&ant, CONTEXT_LIMIT)); }
     s + "\n\n" + &context_md(&p["context"])
 }
@@ -454,11 +539,11 @@ fn api_history(p: &Value, skill_text: &str) -> Result<Value, Error> {
 
 fn chat_anthropic(ctx: &Ctx, p: &Value, emit: &mut dyn FnMut(&str), skill_text: &str) -> Result<(), Error> {
     let key = p["apiKey"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| Error::runtime("Enter an Anthropic API key."))?;
-    let body = json!({"model": p["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(ANTHROPIC_MODEL), "max_tokens": 8192,
-                      "stream": true, "system": system_with_context(ctx, p), "messages": api_history(p, skill_text)?});
     let base = p["baseUrl"].as_str().filter(|b| !b.is_empty()).unwrap_or(ANTHROPIC_BASE).trim_end_matches('/');
-    stream_http(ctx, "Anthropic API", format!("{base}/messages"),
-                vec![("x-api-key", key.into()), ("anthropic-version", "2023-06-01".into())], body, anthropic_text, emit)
+    let api = Api { anthropic: true, label: "Anthropic API", url: format!("{base}/messages"),
+                    headers: vec![("x-api-key", key.into()), ("anthropic-version", "2023-06-01".into())],
+                    model: p["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(ANTHROPIC_MODEL).into() };
+    chat_http(ctx, p, &api, emit, skill_text)
 }
 
 fn chat_openai(ctx: &Ctx, p: &Value, emit: &mut dyn FnMut(&str), kind: &str, skill_text: &str) -> Result<(), Error> {
@@ -466,9 +551,11 @@ fn chat_openai(ctx: &Ctx, p: &Value, emit: &mut dyn FnMut(&str), kind: &str, ski
     let (mut base, mut model, mut key) = (nonempty("baseUrl"), nonempty("model"), nonempty("apiKey"));
     if kind == "local" {
         if base.is_none() || model.is_none() {
-            let servers = scan_local();
-            let srv = servers.iter().find(|s| base.as_deref() == s["endpoint"].as_str()).or(servers.first())
-                .ok_or_else(|| Error::runtime("No local OpenAI-compatible server found on ports 11434, 1234, 8080, 8000."))?;
+            let servers = scan_local(key.as_deref());
+            let srv = pick_server(&servers, base.as_deref(), model.as_deref()).ok_or_else(|| Error::runtime(match &model {
+                Some(m) => format!("No local server has the model {m}. Rescan the AI providers."),
+                None => format!("No local server with a model found. Ports looked at: {}.", local_ports()),
+            }))?;
             base = base.or_else(|| srv["endpoint"].as_str().map(String::from));
             model = model.or_else(|| srv["models"][0].as_str().map(String::from));
         }
@@ -477,12 +564,10 @@ fn chat_openai(ctx: &Ctx, p: &Value, emit: &mut dyn FnMut(&str), kind: &str, ski
         return Err(Error::runtime("Enter an API key."));
     }
     let model = match model { Some(m) => m, None if kind == "local" => return Err(Error::runtime("Choose a model for the local server.")), None => "gpt-4o".into() };
-    let mut msgs = vec![json!({"role": "system", "content": system_with_context(ctx, p)})];
-    msgs.extend(api_history(p, skill_text)?.as_array().cloned().unwrap_or_default());
     let base = base.unwrap_or_else(|| OPENAI_BASE.into());
-    stream_http(ctx, "OpenAI-compatible API", format!("{}/chat/completions", base.trim_end_matches('/')),
-                vec![("authorization", format!("Bearer {}", key.unwrap_or_default()))],
-                json!({"model": model, "messages": msgs, "stream": true}), openai_text, emit)
+    let api = Api { anthropic: false, label: "OpenAI-compatible API", url: format!("{}/chat/completions", base.trim_end_matches('/')),
+                    headers: vec![("authorization", format!("Bearer {}", key.unwrap_or_default()))], model };
+    chat_http(ctx, p, &api, emit, skill_text)
 }
 
 // ---------------------------------------------------------------- CLI providers
@@ -490,9 +575,10 @@ fn chat_openai(ctx: &Ctx, p: &Value, emit: &mut dyn FnMut(&str), kind: &str, ski
 #[derive(Default)]
 struct CliState { session: Option<String>, error: Option<String>, had_text: bool }
 
-/// This executable as `hwacha mcp` rooted at the CLI's project directory: (command, args).
+/// This executable as `hwacha mcp` rooted at the assistant's project directory: (command, args).
+/// `HWACHA_EXE` names another one (tests: their own executable is no server).
 fn hwacha_mcp(root: &Path) -> (String, Vec<String>) {
-    let exe = env::current_exe().map_or_else(|_| "hwacha".into(), |p| p.display().to_string());
+    let exe = env::var_os("HWACHA_EXE").map(PathBuf::from).map_or_else(env::current_exe, Ok).map_or_else(|_| "hwacha".into(), |p| p.display().to_string());
     (exe, ["mcp", "--root", &root.display().to_string(), "--safe"].map(String::from).into())
 }
 
@@ -614,7 +700,7 @@ fn chat_cli(ctx: &Ctx, p: &Value, kind: &str, emit: &mut dyn FnMut(&str), skill_
         .ok_or_else(|| Error::runtime(if claude { "Claude Code CLI not found." } else { "Codex CLI not found." }))?;
     let ant = antimony(ctx, p);
     let allow = p["allowEdits"] == true;
-    let system = assistant_system(true) + "\n\n" + CLI_CONTEXT + if allow { CLI_EDITS } else { CLI_READONLY };
+    let system = assistant_system(true) + "\n\n" + CLI_CONTEXT + TOOL_RULES + if allow { CLI_EDITS } else { CLI_READONLY };
     let session = p["session"].as_str().filter(|s| !s.is_empty());
     let prompt = cli_prompt(&p["messages"], session.is_some())? + p["_instruction"].as_str().unwrap_or("") + skill_text;
     let model = p["model"].as_str().filter(|m| !m.is_empty());
@@ -678,9 +764,10 @@ fn chat(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     }
     let messages = chat_messages(&p["messages"]);
     let Some((_, last)) = messages.last() else { return Err(Error::value("No message to send.")) };
-    let can_read = CLI_PROVIDERS.contains(&kind.as_str());
+    let cli = CLI_PROVIDERS.contains(&kind.as_str());
     let max_effort = p["maxEffort"] == true;
-    let resumed = can_read && p["session"].as_str().is_some_and(|s| !s.is_empty()) && !max_effort;
+    let can_read = cli || !max_effort; // the HTTP providers read the Skills with a tool; Max Effort stages have none
+    let resumed = cli && p["session"].as_str().is_some_and(|s| !s.is_empty()) && !max_effort;
     let loaded: Vec<String> = if resumed {
         p["loadedSkills"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
     } else { vec![] };
@@ -698,7 +785,7 @@ fn chat(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
         + &router::auto_block(route["auto"].as_array().map_or(&[], Vec::as_slice), can_read);
     ctx.progress(json!({"router": route}));
 
-    let mut provider_payload = without(p, &["router", "_instruction"]);
+    let mut provider_payload = without(p, &["router", "_instruction", "_noTools"]);
     let mut text = String::new();
     let mut out = json!({"provider": kind, "skills": route});
     if max_effort && !ctx.cancelled() {
@@ -708,6 +795,7 @@ fn chat(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
             let mut sp = fresh.clone();
             sp["messages"] = hist.clone();
             sp["_instruction"] = json!(format!("\n\n{prompt}"));
+            sp["_noTools"] = json!(true);
             let mut draft = String::new();
             match provider_call(ctx, &sp, &kind, &mut |t| draft.push_str(t), &skill_text) {
                 Err(e) if e.kind != "NoAssistantReply" => return Err(e),

@@ -270,15 +270,17 @@ pub fn parse_data(_: &Ctx, payload: &Value) -> Result<Value, Error> {
 
     // time column
     let mut time_col = None;
-    let base = |ci: &Map<String, Value>| s(ci, "base").trim().to_string();
-    let named = |ci: &Map<String, Value>| { let k = base(ci).to_lowercase(); k != "s" && k != "h" && (time_name(&k).is_some() || k.starts_with("time")) };
-    // `s` and `h` are time units only when no column has a full name; `S` and `H` are species
-    if let Some(j) = info.iter().position(named).or_else(|| info.iter().position(|ci| matches!(base(ci).as_str(), "s" | "h"))) {
-        let ci = &mut info[j];
-        let key = base(ci).to_lowercase();
-        time_col = Some(s(ci, "name"));
-        ci["role"] = json!("time");
-        if ci["unit"].is_null() { ci["unit"] = json!(time_name(&key).flatten()); }
+    // `s` and `h` are units but also species names: the time only when no other column is
+    let unit_name = |ci: &Map<String, Value>| matches!(s(ci, "base").trim().to_lowercase().as_str(), "s" | "h");
+    let (named, units): (Vec<_>, Vec<_>) = info.iter_mut().partition(|ci| !unit_name(ci));
+    for ci in named.into_iter().chain(units) {
+        let key = s(ci, "base").trim().to_lowercase();
+        if time_name(&key).is_some() || key.starts_with("time") {
+            time_col = Some(s(ci, "name"));
+            ci["role"] = json!("time");
+            if ci["unit"].is_null() { ci["unit"] = json!(time_name(&key).flatten()); }
+            break;
+        }
     }
     if time_col.is_none() && numeric[0] {
         let vals: Vec<f64> = rows.iter().filter_map(|r| if let Cell::Num(f) = r[0] { Some(f) } else { None }).collect();

@@ -19,7 +19,7 @@ pub mod expr;
 mod nitro;
 pub mod opt;
 
-use hwacha_engine::{serde_json::{json, Value}, Ctx, Error, Handler, RoadRunner};
+use hwacha_engine::{py_float, serde_json::{json, Value}, Ctx, Error, Handler, RoadRunner};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -53,16 +53,6 @@ pub fn fmt_g(v: f64, prec: usize) -> String {
     let x: i32 = x.parse().unwrap();
     let strip = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
     if x >= -4 && x < prec as i32 { strip(&format!("{:.*}", (prec as i32 - 1 - x) as usize, v)) } else { format!("{}e{}{:02}", strip(m), if x < 0 { '-' } else { '+' }, x.abs()) }
-}
-
-/// Python repr(float).
-pub fn py_float(v: f64) -> String {
-    if !v.is_finite() { return fmt_g(v, 6); }
-    if v == 0.0 { return if v.is_sign_negative() { "-0.0".into() } else { "0.0".into() }; }
-    let e = format!("{v:e}");
-    let (m, x) = e.split_once('e').unwrap();
-    let x: i32 = x.parse().unwrap();
-    if (-4..16).contains(&x) { let s = format!("{v}"); if s.contains('.') { s } else { s + ".0" } } else { format!("{m}e{}{:02}", if x < 0 { '-' } else { '+' }, x.abs()) }
 }
 
 /// Python str() of a JSON value (numbers as Python prints int / float).
@@ -171,11 +161,9 @@ pub fn sigmas(problem: &Value) -> Result<Vec<Vec<f64>>, String> {
 // ---------------------------------------------------------------- model ids
 
 fn model_ids(rr: &RoadRunner) -> HashMap<String, String> {
-    let mut ids = HashMap::new();
-    for s in rr.floating_ids().into_iter().chain(rr.boundary_ids()) { ids.insert(s.clone(), format!("[{s}]")); }
-    for s in rr.global_parameter_ids().into_iter().chain(rr.compartment_ids()).chain(rr.reaction_ids()) { ids.insert(s.clone(), s); }
-    ids.insert("time".into(), "time".into());
-    ids
+    let ids = [rr.floating_ids(), rr.boundary_ids(), rr.global_parameter_ids(), rr.compartment_ids(), rr.reaction_ids(), vec!["time".into()]].concat();
+    let sel = hwacha_engine::selectors(rr, &ids);
+    ids.into_iter().zip(sel).collect()
 }
 
 /// 'init([S1])' / '[S1]' / 'S1' -> 'S1'.
@@ -526,39 +514,6 @@ pub fn run_fit(problem: &Value, source: &str, rr: RoadRunner, ctx: Option<&Ctx>)
     Ok(r)
 }
 
-// ---------------------------------------------------------------- antimony substitution
-
-/// Replace top-level `id = value` assignments (not `:=` rules, not inside comments) with new values;
-/// append missing ones before the final `end` (or at the end of a flat model).
-pub fn substitute_antimony(src: &str, values: &[(String, f64)]) -> String {
-    use hwacha_engine::text::{main_end, mask, with_unit};
-    let (mut out, mut add) = (src.to_string(), vec![]);
-    for (k, v) in values {
-        let re = regex::Regex::new(&format!(
-            r"(?m)(?:^|;)\s*(?:(?:const|var|species|compartment|formula|substanceOnly)\s+)*{}\s*=([^=;\n][^;\n]*)", regex::escape(k))).unwrap();
-        let v = fmt_g(*v, 10);
-        let code = mask(&out);
-        let hits: Vec<(usize, usize)> = re.captures_iter(&code).map(|c| {
-            let m = c.get(1).unwrap();
-            let mut depth = 0; // `species A = 1, B = 2`: the value ends at the comma
-            let len = m.as_str().find(|c| { depth += (c == '(') as i32 - (c == ')') as i32; c == ',' && depth == 0 }).unwrap_or(m.len());
-            (m.start(), m.start() + code[m.start()..][..len].trim_end().len())
-        }).collect();
-        if hits.is_empty() { add.push(format!("{k} = {v};  // fitted")) }
-        for (s, e) in hits.into_iter().rev() { out.replace_range(s..e, &format!(" {}", with_unit(&out[s..e], &v))) }
-    }
-    if add.is_empty() { return out }
-    match main_end(&mask(&out)) {
-        Some(e) => {
-            let at = out[..e].trim_end_matches([' ', '\t']).len();
-            let nl = if out[..at].ends_with('\n') { "" } else { "\n" };
-            out.insert_str(at, &format!("{nl}{}", add.iter().map(|a| format!("  {a}\n")).collect::<String>()));
-        }
-        None => out = format!("{out}\n{}", add.join("\n")),
-    }
-    out
-}
-
 // ---------------------------------------------------------------- handlers
 
 fn problem_of(payload: &Value) -> Result<&Value, Error> {
@@ -601,11 +556,15 @@ fn h_fit(ctx: &Ctx, payload: &Value) -> Result<Value, Error> {
     let (errors, _) = validate_problem(problem, &mut rr);
     if !errors.is_empty() { return Err(Error::value(format!("invalid calibration problem: {}", errors.join("; ")))); }
     let mids = model_ids(&rr);
+    // fixed at another value than the model's: the fit used it, so the fitted text needs it too
+    let fixed: Vec<(String, f64)> = problem["parameters"].as_array().into_iter().flatten().filter(|p| !truthy(p.get("fit"), true))
+        .filter_map(|p| Some((p["id"].as_str()?.to_string(), p["value"].as_f64()?)))
+        .filter(|(id, v)| mids.get(id).is_some_and(|sel| rr.get_value(sel).is_ok_and(|m| m != *v))).collect();
     let mut res = run_fit(problem, &src, rr, Some(ctx))?;
     if res["status"] == "cancelled" { res["cancelled"] = json!(true); }
     let est: Vec<(String, f64)> = res["parameters"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["estimate"].as_f64().unwrap()))
-        .filter(|(id, _)| mids.contains_key(id)).collect(); // condition parameters are not model values
-    res["antimony"] = json!(substitute_antimony(&src, &est));
+        .filter(|(id, _)| mids.contains_key(id)).chain(fixed).collect(); // condition parameters are not model values
+    res["antimony"] = json!(hwacha_pathway::set_values(&src, &est)?.0);
     Ok(res)
 }
 

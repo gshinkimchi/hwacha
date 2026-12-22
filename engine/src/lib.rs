@@ -24,7 +24,6 @@
 pub mod annotation_terms;
 mod interaction;
 mod session;
-pub mod text;
 
 pub use roadrunner_nitro;
 pub use roadrunner_nitro::rr::{Matrix, RoadRunner};

@@ -222,7 +222,7 @@ pub fn test(cfg: &Value, url: &str) -> Value {
 pub fn hint_line(hint: &[Value], can_read: bool) -> String {
     if hint.is_empty() { return String::new(); }
     let names: Vec<String> = hint.iter().map(|h| format!("{} ({:.2})", h[0].as_str().unwrap_or(""), h[1].as_f64().unwrap_or(0.0))).collect();
-    let how = if can_read { "Open its SKILL.md under skills/ with Read." }
+    let how = if can_read { "Open its SKILL.md under skills/." }
               else { "You cannot open Skill files in this chat; if your answer depends on one, say it was not loaded." };
     format!("\n\n[router] likely needed: {}. {how}", names.join(", "))
 }

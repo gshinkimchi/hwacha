@@ -1,11 +1,36 @@
 //! Requests, results and the pure logic around them (scan grid, CSV, variable lists).
-use hwacha_engine::serde_json::json;
+use hwacha_engine::serde_json::{self, json};
 use hwacha_engine::{Ctx, Error, ModelInfo, ScanOptions, Session, SteadyState, SteadyStateRequest, TimeCourseRequest};
 use serde::{Deserialize, Serialize};
 
+/// The most rows a tool reply carries.
+pub const MAX_ROWS: usize = 2000;
+/// At most `MAX_ROWS` evenly spaced indices of `len` rows, first and last kept.
+pub fn sample_indices(len: usize) -> impl Iterator<Item = usize> {
+    let count = len.min(MAX_ROWS);
+    (0..count).map(move |i| i * len.saturating_sub(1) / count.saturating_sub(1).max(1))
+}
+
 /// A table of numbers; column 0 is the default x axis.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Table { pub columns: Vec<String>, pub rows: Vec<Vec<f64>> }
+pub struct Table { pub columns: Vec<String>, #[serde(deserialize_with = "nan_rows")] pub rows: Vec<Vec<f64>> }
+
+/// Rows of numbers as saved: JSON has no NaN or infinity, so serde_json writes null, which it does not read back as f64.
+fn nan_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
+    let rows = Vec::<Vec<Option<f64>>>::deserialize(d)?;
+    Ok(rows.into_iter().map(|r| r.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect()).collect())
+}
+
+/// A saved steady state: its matrices as `nan_rows` (the control coefficients of a species at 0 are NaN).
+fn nan_steady<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SteadyState, D::Error> {
+    use serde::de::Error;
+    let mut v = serde_json::Value::deserialize(d)?;
+    let mut take = |k: &str| nan_rows(std::mem::replace(&mut v[k]["values"], json!([]))).map_err(D::Error::custom);
+    let m = [take("jacobian")?, take("concentrationControl")?, take("fluxControl")?, take("elasticities")?];
+    let mut s: SteadyState = serde_json::from_value(v).map_err(D::Error::custom)?;
+    [s.jacobian.values, s.concentration_control.values, s.flux_control.values, s.elasticities.values] = m;
+    Ok(s)
+}
 
 impl Table {
     pub fn column(&self, i: usize) -> impl Iterator<Item = f64> + '_ { self.rows.iter().map(move |r| r.get(i).copied().unwrap_or(f64::NAN)) }
@@ -16,7 +41,7 @@ pub enum Outcome {
     TimeCourse(Table),
     /// time course scan: columns `time`, then `S1 [k1=0.1]` ...; steady scan: column 0 is the parameter
     Scan { steady: bool, table: Table, #[serde(default)] per_value: usize },
-    Steady(SteadyState),
+    Steady(#[serde(deserialize_with = "nan_steady")] SteadyState),
 }
 
 impl Outcome {

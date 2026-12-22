@@ -194,7 +194,7 @@ fn run(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &AppCtx) {
             else { match &c.validated.1 { None => Some("Checking the problem…".into()),
                 Some(v) if v["ok"] != true => Some(format!("Fix the problem first: {}", v["errors"][0].as_str().unwrap_or(""))), _ => None } };
         let can = !running && why.is_none();
-        if named(ui.add(Button::new("Run").accent(Accent::Green).enabled(can).disabled_reason(why)), Role::Button, "Run fit").clicked() {
+        if crate::jobs::run_clicked(&named(ui.add(Button::new("Run").accent(Accent::Green).enabled(can).disabled_reason(why)), Role::Button, "Run fit")) {
             c.start_fit(ctx);
         }
         let stop = named(ui.add(Button::new("Cancel").outline().enabled(running)), Role::Button, "Cancel fit")

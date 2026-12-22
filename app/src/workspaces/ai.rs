@@ -19,6 +19,7 @@ pub struct Assistant {
     provider: String,
     anthropic_key: String,
     openai_key: String,
+    local_key: String,
     model: String,
     base_url: String,
     include_model: bool,
@@ -73,7 +74,7 @@ impl Default for Assistant {
     fn default() -> Self {
         Assistant {
             providers: None, providers_error: None, providers_job: None, provider: String::new(),
-            anthropic_key: String::new(), openai_key: String::new(), model: String::new(), base_url: String::new(),
+            anthropic_key: String::new(), openai_key: String::new(), local_key: String::new(), model: String::new(), base_url: String::new(),
             include_model: true, router_on: false, router: "layla".into(), jev_key: String::new(), auto_load: false,
             max_effort: false, runtime: None, runtime_job: None, test: None, test_job: None, install_job: None,
             install_progress: (0, 0), install_error: None, consented: vec![], asking_consent: false, messages: vec![],
@@ -122,7 +123,7 @@ impl Assistant {
 
     fn poll(&mut self, ctx: &AppCtx) {
         if self.providers.is_none() && self.providers_job.is_none() && self.providers_error.is_none() {
-            self.providers_job = Some(call(ctx, "ai.providers", json!({})));
+            self.providers_job = Some(call(ctx, "ai.providers", json!({"localKey": self.local_key.trim()})));
         }
         if let Some(r) = self.providers_job.as_mut().and_then(Job::take) {
             self.providers_job = None;
@@ -153,6 +154,8 @@ impl Assistant {
             if let Some(d) = f["delta"].as_str() {
                 msg.text.push_str(d);
                 msg.phase = Some("Writing".into());
+            } else if let Some(t) = f["tool"].as_str() {
+                msg.phase = Some(format!("Running {}", t.replace('_', " ")));
             } else if let Some(ph) = f["phase"].as_str() {
                 msg.phase = Some(format!("Max Effort: {ph}"));
             } else if f.get("router").is_some() {
@@ -202,6 +205,10 @@ impl Assistant {
         list.iter().find(|p| self.available(p)).or(list.first()).and_then(|p| p["id"].as_str()).unwrap_or("").into()
     }
     fn current(&self) -> Option<&Value> { self.provider_list().into_iter().find(|p| p["id"] == self.provider.as_str()) }
+    /// The local servers found: {label, endpoint, models, needsKey}.
+    fn servers(&self) -> Vec<&Value> {
+        self.provider_list().into_iter().filter(|p| p["id"] == "local").flat_map(|p| p["servers"].as_array().into_iter().flatten()).collect()
+    }
     fn provider_name(&self) -> String { self.current().and_then(|p| p["name"].as_str()).unwrap_or("the provider").into() }
     fn key(&mut self) -> Option<&mut String> {
         match self.provider.as_str() { "anthropic-key" => Some(&mut self.anthropic_key), "openai-key" => Some(&mut self.openai_key), _ => None }
@@ -244,8 +251,17 @@ impl Assistant {
             "router": self.router_cfg(), "maxEffort": self.max_effort,
         });
         let nonempty = |s: &str| (!s.trim().is_empty()).then(|| json!(s.trim()));
-        let key = match self.provider.as_str() { "anthropic-key" => nonempty(&self.anthropic_key), "openai-key" => nonempty(&self.openai_key), _ => None };
-        for (k, v) in [("apiKey", key), ("model", nonempty(&self.model)), ("baseUrl", nonempty(&self.base_url))] {
+        let (key, base) = match self.provider.as_str() {
+            "anthropic-key" => (nonempty(&self.anthropic_key), nonempty(&self.base_url)),
+            "openai-key" => (nonempty(&self.openai_key), nonempty(&self.base_url)),
+            // the server that has the model, and the key only if that server asks for one
+            "local" => match self.servers().into_iter().find(|s| s["models"].as_array().is_some_and(|m| m.iter().any(|m| *m == self.model))) {
+                Some(s) => (nonempty(&self.local_key).filter(|_| s["needsKey"] == true), s["endpoint"].as_str().and_then(nonempty)),
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+        for (k, v) in [("apiKey", key), ("model", nonempty(&self.model)), ("baseUrl", base)] {
             if let Some(v) = v { payload[k] = v; }
         }
         if let Some((p, session, loaded)) = &self.session {
@@ -627,6 +643,7 @@ impl Assistant {
         } else {
             format!("Your message and the earlier messages will be sent to {name}.")
         };
+        let body = format!("{body} The AI can also run Hwacha's tools and open your saved projects; what they return is sent too.");
         let mut allow = false;
         Callout::new(CalloutTone::Warning).title("Send to this provider?").body(body).multiline().tinted().show(ui, |ui| {
             if ui.add(Button::new("Allow for this session").accent(Accent::Blue)).clicked() { allow = true; }
@@ -655,7 +672,7 @@ impl Assistant {
                     .enabled(self.providers_job.is_none()));
                 if r.clicked() {
                     self.providers_error = None;
-                    self.providers_job = Some(call(ctx, "ai.providers", json!({})));
+                    self.providers_job = Some(call(ctx, "ai.providers", json!({"localKey": self.local_key.trim()})));
                 }
             });
         });
@@ -680,9 +697,18 @@ impl Assistant {
                 }
             }
             "local" => {
-                let models: Vec<String> = self.current().map(|c| c["servers"].as_array().into_iter().flatten()
-                    .flat_map(|s| s["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)))
-                    .collect()).unwrap_or_default();
+                let models: Vec<String> = self.servers().into_iter()
+                    .flat_map(|s| s["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from))).collect();
+                let keyed: Vec<String> = self.servers().into_iter().filter(|s| s["needsKey"] == true).filter_map(|s| s["label"].as_str().map(String::from)).collect();
+                if !keyed.is_empty() {
+                    let r = ui.add(TextInput::new(&mut self.local_key).label("API key").password(true).revealable(true).id_salt("ai_local_key"))
+                        .on_hover_text(format!("{} asks for a key. Copy it from its local server settings, then press Enter.", keyed.join(", ")))
+                        .accessible_name("Local server API key");
+                    if r.lost_focus() && self.providers_job.is_none() {
+                        self.providers_error = None;
+                        self.providers_job = Some(call(ctx, "ai.providers", json!({"localKey": self.local_key.trim()})));
+                    }
+                }
                 if !models.is_empty() {
                     if !models.contains(&self.model) { self.model = models[0].clone(); }
                     ui.add(Select::strings("ai_local_model", &mut self.model, models).label("Model"));

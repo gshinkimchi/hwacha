@@ -50,6 +50,17 @@ impl Runner {
 /// same place, so a double-clicked Run would otherwise start the run and cancel it at once.
 pub fn stop_clicked(r: &egui::Response) -> bool { r.clicked() && !r.double_clicked() }
 
+/// A workspace's Run button was clicked, or ⌘↵ pressed while it can run. Its output tab comes to the front.
+pub fn run_clicked(r: &egui::Response) -> bool {
+    let key = r.enabled() && r.ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(RUN_KEY))).is_some();
+    let run = r.clicked() || key;
+    if run { r.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(RUN_STARTED), true)); }
+    run
+}
+/// Set in egui's memory for one frame: ⌘↵ for the workspace's Run button, and that button's answer to the window.
+pub(crate) const RUN_KEY: &str = "ws_run_key";
+pub(crate) const RUN_STARTED: &str = "ws_run_started";
+
 /// A running (or finished) engine call. Errors are the engine's text, verbatim.
 pub struct Job<T = Value> {
     /// Progress values the handler sent with `ctx.progress(..)`; drain with `try_iter()`.
@@ -58,6 +69,11 @@ pub struct Job<T = Value> {
     result: Receiver<Result<T, String>>,
     done: Option<Result<T, String>>,
     started: web_time::Instant,
+}
+
+/// Nobody can take a dropped job's result: its work stops at the next cancel point.
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) { self.cancel() }
 }
 
 impl<T> Job<T> {
