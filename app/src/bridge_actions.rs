@@ -164,7 +164,7 @@ fn poll_calls(app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context
 
     // UI-originated simulations and model loads use the same state as bridge calls.
     for _ in 0..16 {
-        if app.run.is_some() || app.status == ModelStatus::Loading && app.project.is_some() {
+        if app.runs.current.is_some() || app.model.status == ModelStatus::Loading && app.project.is_some() {
             return;
         }
         let Some(call) = app.bridge.queued.pop_front() else {
@@ -207,32 +207,32 @@ impl Wait {
     fn poll(&mut self, app: &mut State, layout: &mut DockLayout<Tab>, ctx: &egui::Context, call: &Call) -> Option<Reply> {
         match self {
             Self::Load(_, run)
-                if app.status == ModelStatus::Loading || *run && app.run.is_some() =>
+                if app.model.status == ModelStatus::Loading || *run && app.runs.current.is_some() =>
             {
                 None
             }
             Self::Load(value, run) => {
                 if value.is_null() {
                     Some(Ok(model_result(app)))
-                } else if let ModelStatus::Error(error) = &app.status {
+                } else if let ModelStatus::Error(error) = &app.model.status {
                     Some(Err(error.clone()))
-                } else if *run && let Some((_, error)) = &app.run_error {
+                } else if *run && let Some((_, error)) = &app.runs.error {
                     Some(Err(error.clone()))
                 } else {
                     Some(Ok(value.take()))
                 }
             }
             Self::Run(reply, progress) => {
-                if app.progress != *progress {
-                    *progress = app.progress;
+                if app.runs.progress != *progress {
+                    *progress = app.runs.progress;
                     if let Some((done, total)) = *progress {
                         call.progress(json!({"done": done, "total": total}));
                     }
                 }
-                if app.run.is_some() || app.status == ModelStatus::Loading {
+                if app.runs.current.is_some() || app.model.status == ModelStatus::Loading {
                     return None;
                 }
-                Some(if let Some((_, error)) = &app.run_error {
+                Some(if let Some((_, error)) = &app.runs.error {
                     Err(error.clone())
                 } else {
                     match reply {
@@ -367,8 +367,8 @@ fn status(app: &State, layout: &DockLayout<Tab>) -> Value {
             layout.active_tabs().into_iter().map(|tab| app.tab_label(*tab)).collect::<Vec<_>>()
         } else { Vec::new() },
         "theme": if app.settings.light { "light" } else { "dark" },
-        "running": app.run.is_some() || matches!(app.bridge.active, Some((_, Wait::Workspace(_), _))),
-        "model_status": match (app.project.is_some(), &app.status) {
+        "running": app.runs.current.is_some() || matches!(app.bridge.active, Some((_, Wait::Workspace(_), _))),
+        "model_status": match (app.project.is_some(), &app.model.status) {
             (true, ModelStatus::Loaded) => "Loaded",
             (true, ModelStatus::Loading) => "Loading",
             (true, ModelStatus::Error(_)) => "Error",
@@ -378,11 +378,11 @@ fn status(app: &State, layout: &DockLayout<Tab>) -> Value {
 }
 
 fn model_result(app: &State) -> Value {
-    match &app.status {
+    match &app.model.status {
         ModelStatus::Error(error) => {
-            json!({"ok": false, "errors": [error], "antimony": app.editor.text})
+            json!({"ok": false, "errors": [error], "antimony": app.model.editor.text})
         }
-        _ => json!({"ok": true, "antimony": app.editor.text}),
+        _ => json!({"ok": true, "antimony": app.model.editor.text}),
     }
 }
 
@@ -517,10 +517,10 @@ fn handle(
             }
             Ok(Now(json!({"closed": info})))
         }
-        "model.get" => Ok(Now(json!({"antimony": app.editor.text}))),
+        "model.get" => Ok(Now(json!({"antimony": app.model.editor.text}))),
         "model.set" => {
             let text = args["antimony"].as_str().ok_or("Provide antimony.")?;
-            app.editor.replace(text.to_owned());
+            app.model.editor.replace(text.to_owned());
             app.model_changed(0.0);
             layout.activate(&Tab::Model);
             Ok(Later(Wait::Load(Value::Null, false)))
@@ -528,9 +528,9 @@ fn handle(
         "model.undo" => {
             let redo = args["redo"] == true;
             let changed = if redo {
-                app.editor.redo()
+                app.model.editor.redo()
             } else {
-                app.editor.undo()
+                app.model.editor.undo()
             };
             if !changed {
                 return Err(if redo {
@@ -558,8 +558,8 @@ fn handle(
         }
         "sliders.set" | "sliders.reset" => sliders(app, layout, ctx, action, args),
         "sliders.copyToModel" => {
-            if let Some(text) = crate::panels::slider_model_text(project(app)?, &app.editor.text)? {
-                app.editor.replace(text);
+            if let Some(text) = crate::panels::slider_model_text(project(app)?, &app.model.editor.text)? {
+                app.model.editor.replace(text);
                 app.model_changed(0.0);
                 Ok(Later(Wait::Load(Value::Null, false)))
             } else {
@@ -779,7 +779,7 @@ fn time_settings(time: &mut TimeCourseSettings, args: &TimeArgs) -> Result<(), S
 }
 
 fn model_ready(app: &State) -> Result<(), String> {
-    if let ModelStatus::Error(error) = &app.status {
+    if let ModelStatus::Error(error) = &app.model.status {
         Err(error.clone())
     } else {
         Ok(())
@@ -819,7 +819,7 @@ fn simulate(
             let log = args.log.unwrap_or(false);
             sim::scan_values(args.min, args.max, args.count, log)?;
             if !app
-                .info
+                .model.info
                 .as_ref()
                 .into_iter()
                 .flat_map(sim::settable)
@@ -856,7 +856,7 @@ fn table(columns: &[String], rows: &[Vec<f64>]) -> Value {
 
 fn simulation_result(app: &State, task: Task) -> Reply {
     if task == Task::Steady {
-        let steady = app.steady.as_ref().ok_or("No steady-state result.")?;
+        let steady = app.results.steady.as_ref().ok_or("No steady-state result.")?;
         let len = steady.concentrations.len();
         let (names, rows): (Vec<_>, Vec<_>) = sample_indices(len)
             .map(|i| (&steady.concentrations[i].name, [steady.concentrations[i].value]))
@@ -871,12 +871,12 @@ fn simulation_result(app: &State, task: Task) -> Reply {
     }
     if task == Task::Stochastic {
         return app
-            .stochastic
+            .results.stochastic
             .as_ref()
             .map(|(t, _, _)| table(&t.column_names, &t.rows))
             .ok_or("No stochastic result.".into());
     }
-    app.outcome
+    app.results.outcome
         .as_ref()
         .and_then(sim::Outcome::table)
         .map(|t| table(&t.columns, &t.rows))
@@ -891,7 +891,7 @@ fn sliders(
     args: &Value,
 ) -> Result<ResultInFrame, String> {
     model_ready(app)?;
-    let adjustable = app.info.as_ref().map(sim::slidable).unwrap_or_default();
+    let adjustable = app.model.info.as_ref().map(sim::slidable).unwrap_or_default();
     let p = app.project.as_mut().unwrap();
     if action == "sliders.set" {
         let changes: BTreeMap<String, f64> = read(&args["values"])?;
@@ -962,7 +962,7 @@ fn export(app: &State, args: &Value) -> Result<ResultInFrame, String> {
     let kind = match required(args, "kind")? {
         "antimony" => {
             return Ok(Now(
-                json!({"filename": format!("{name}.ant"), "text": app.editor.text}),
+                json!({"filename": format!("{name}.ant"), "text": app.model.editor.text}),
             ));
         }
         "csv" => {
@@ -1142,7 +1142,7 @@ fn plot3d(
     }
     layout.activate(&Tab::Plot3d);
     let value = json!({"mode": mode, "axes": axes});
-    if axes.as_ref().is_some_and(|axes| !matches!(&app.outcome,
+    if axes.as_ref().is_some_and(|axes| !matches!(&app.results.outcome,
         Some(sim::Outcome::TimeCourse(table)) if axes.iter().all(|axis| table.columns.contains(axis)))) {
         app.start(Task::TimeCourse);
         Ok(Later(Wait::Run(RunReply::Data(value), None)))

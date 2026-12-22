@@ -539,8 +539,11 @@ fn bad_arguments_are_errors() {
     }
     // 5.0 is an integer, null is "not given"
     assert_eq!(m.ok(20, "simulate", json!({"points": 5.0, "end": null}))["rows"].as_array().unwrap().len(), 5);
-    let scan = m.ok(21, "parameter_scan", json!({"parameter": "k1", "values": [1], "selections": ["J1"]}));
-    assert!(scan["results"][0]["error"].as_str().unwrap().contains("J1"), "{scan}");
+    // a scan where no point works is an error; one failing point is a row of the result
+    for (id, args, says) in [(21, json!({"parameter": "k1", "values": [1], "selections": ["J1"]}), "J1"), (23, json!({"parameter": "nope", "values": [1, 2]}), "nope")] {
+        let (err, msg) = m.tool(id, "parameter_scan", args);
+        assert!(err && msg.as_str().unwrap().contains(says), "{msg}");
+    }
     // the model's values, not where the last run ended
     assert_eq!(m.ok(22, "inspect_model", json!({}))["floatingSpecies"]["S1"], 0.0);
     let _ = std::fs::remove_dir_all(root);

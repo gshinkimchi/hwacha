@@ -1,9 +1,10 @@
 //! The window: menu bar, task panel, docked Model / workspace / Results tabs, status bar.
 use crate::editor::Editor;
 use crate::jobs::{Job, Runner};
+use crate::panels::PanelUi;
+use crate::runs::{Results, Runs};
 use crate::project::{self, DarkTheme, Example, LightTheme, Listed, Project, Settings, Store};
 use crate::sim::{self, Outcome};
-use crate::workspaces::stochastic;
 use crate::workspaces::{self, AppCtx, Proposal, Workspace};
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 use elegance::{
@@ -11,7 +12,6 @@ use elegance::{
     MenuItem, Modal, SubMenuItem, Theme, Toast, Toasts, glyphs,
 };
 use hwacha_engine::{ModelInfo, SteadyState};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,8 +20,8 @@ pub enum Tab { Model, Workspace(usize), Plot, Text, Plot3d, Steady }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task { TimeCourse, Stochastic, Steady, Scan, History }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum ModelStatus { Empty, Loading, Loaded, Error(String) }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ModelStatus { #[default] Empty, Loading, Loaded, Error(String) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
@@ -62,19 +62,6 @@ impl CopyFeedback {
     }
 }
 
-enum RunOutput {
-    Deterministic(Outcome, Option<String>),
-    Stochastic(hwacha_engine::TimeCourse),
-}
-
-pub(crate) struct Running {
-    job: Job<RunOutput>,
-    pub(crate) task: Task,
-    pub(crate) slider_refresh: bool,
-    model: String,
-    settings: project::RunSettings,
-}
-
 /// A number box that rejects bad input with a reason and keeps the old value (§7.1).
 #[derive(Default)]
 pub(crate) struct NumField { pub text: String, pub msg: Option<String>, pub synced: Option<f64> }
@@ -95,6 +82,26 @@ pub(crate) fn spin(ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusi
     *v != old
 }
 
+/// The model text and what the engine read from it.
+#[derive(Default)]
+pub(crate) struct Model {
+    pub(crate) editor: Editor,
+    pub(crate) info: Option<ModelInfo>,
+    pub(crate) status: ModelStatus,
+    pub(crate) job: Option<Job<ModelInfo>>,
+    /// When the changed text is loaded (delayed while typing).
+    pub(crate) due: Option<f64>,
+}
+
+/// What the project's file on disk holds.
+#[derive(Default)]
+pub(crate) struct Saving {
+    pub(crate) saved: Vec<u8>,
+    /// Bit i: workspace i was drawn (could have changed) since the last save check.
+    drawn: u64,
+    checked: f64,
+}
+
 pub struct State {
     pub(crate) runner: Runner,
     pub(crate) bridge: crate::bridge_actions::Dispatcher,
@@ -104,35 +111,14 @@ pub struct State {
     pub(crate) projects: Vec<Listed>,
     pub(crate) confirm_delete: Option<String>,
     pub(crate) renaming: Option<String>,
-    pub(crate) editor: Editor,
+    pub(crate) model: Model,
+    pub(crate) runs: Runs,
+    pub(crate) results: Results,
+    pub(crate) panel: PanelUi,
+    pub(crate) saving: Saving,
     pub(crate) example_undo_hint: bool,
     pub(crate) examples: Vec<Example>,
     pub(crate) task: Task,
-    pub(crate) info: Option<ModelInfo>,
-    pub(crate) status: ModelStatus,
-    load_job: Option<Job<ModelInfo>>,
-    load_due: Option<f64>,
-    run_after_load: Option<(Task, bool, bool)>,
-    pub(crate) run: Option<Running>,
-    /// A queued time-course run, with flags for reset and slider refresh.
-    rerun: Option<(bool, bool)>,
-    pub(crate) run_ms: Option<f64>,
-    /// The last run's error, with the task that failed: shown only with that task's results.
-    pub(crate) run_error: Option<(Task, String)>,
-    pub(crate) progress: Option<(u64, u64)>,
-    pub(crate) outcome: Option<Outcome>,
-    /// The model texts `outcome` and `steady` came from: a later edit marks them out of date.
-    pub(crate) outcome_src: String,
-    pub(crate) steady_src: String,
-    pub(crate) stochastic: Option<(hwacha_engine::TimeCourse, project::RunSettings, String)>,
-    continuation: Option<(Task, String)>,
-    pub(crate) steady: Option<SteadyState>,
-    pub(crate) fields: HashMap<String, NumField>,
-    pub(crate) var_filter: String,
-    pub(crate) var_group: usize,
-    pub(crate) slider_filter: String,
-    pub(crate) add_slider: String,
-    pub(crate) decimals: usize,
     pub(crate) proposal: Option<Proposal>,
     pub(crate) workspaces: Vec<Box<dyn Workspace>>,
     /// The workspace whose output tab is in front, so its controls fill the control panel (None = the task panel).
@@ -144,18 +130,9 @@ pub struct State {
     pub(crate) about: bool,
     pub(crate) prefs: bool,
     pub(crate) biomodels: crate::biomodels::BioModels,
-    saved: Vec<u8>,
-    /// Bit i: workspace i was drawn (could have changed) since the last save check.
-    drawn: u64,
-    last_save_check: f64,
     pending: Vec<Action>,
     exports: Vec<(Job<Vec<u8>>, PathBuf)>,
-    /// Text View's Python view: (model + settings it was made from, the export.python job).
-    pub(crate) python: Option<(String, Job<Vec<u8>>)>,
-    pub(crate) text_python: bool,
-    /// Text View: selected rows and the shift-click anchor.
-    pub(crate) text_sel: std::collections::BTreeSet<usize>, pub(crate) text_anchor: usize,
-    focus_tab: Option<Tab>,
+    pub(crate) focus_tab: Option<Tab>,
     /// The 3D tab's trajectory X, Y, Z while Trajectory is shown: every run keeps these columns.
     pub(crate) traj: Option<[String; 3]>,
 }
@@ -239,15 +216,13 @@ impl HwachaApp {
         // Iridium's columns: control panel (left, beside the dock), Model, output; the chosen workspace adds its output tab
         let layout = DockLayout::from_node(DockNode::row(0.4, DockNode::tabs([Tab::Model]), DockNode::tabs([Tab::Plot, Tab::Text, Tab::Plot3d, Tab::Steady])));
         let mut st = State {
+            model: Default::default(), runs: Default::default(), results: Default::default(), panel: Default::default(), saving: Default::default(),
             bridge: Default::default(), runner: Runner::new(egui), store, settings, project: None, projects: vec![], confirm_delete: None, renaming: None,
-            editor: Editor::default(), example_undo_hint: false, examples: project::examples(), task: Task::TimeCourse, info: None, status: ModelStatus::Empty,
-            load_job: None, load_due: None, run_after_load: None, run: None, rerun: None, run_ms: None, run_error: None, progress: None, outcome: None, outcome_src: String::new(), steady_src: String::new(),
-            steady: None, stochastic: None, continuation: None, fields: HashMap::new(), var_filter: String::new(), var_group: 1, slider_filter: String::new(),
-            add_slider: String::new(), decimals: 4, proposal: None, workspaces, ws_view: None,
+            example_undo_hint: false, examples: project::examples(), task: Task::TimeCourse,                                     proposal: None, workspaces, ws_view: None,
             #[cfg(feature = "assistant")]
             assistant: Default::default(),
             plot_rect: egui::Rect::NOTHING,
-            about: false, prefs: false, biomodels: Default::default(), saved: vec![], drawn: 0, last_save_check: 0.0, pending: vec![], exports: vec![], python: None, text_python: false, text_sel: Default::default(), text_anchor: 0, focus_tab: None, traj: None,
+            about: false, prefs: false, biomodels: Default::default(), pending: vec![], exports: vec![], focus_tab: None, traj: None,
         };
         #[cfg(feature = "assistant")]
         { st.assistant.chats_dir = Some(st.store.chats_dir()); st.assistant.chat_height = st.settings.chat_height; }
@@ -286,18 +261,18 @@ impl HwachaApp {
     }
 
     /// Test hooks.
-    pub fn editor_text(&self) -> &str { &self.st.editor.text }
-    pub fn set_editor_text(&mut self, text: &str) { self.st.editor.replace(text.into()); self.st.model_changed(0.0); }
+    pub fn editor_text(&self) -> &str { &self.st.model.editor.text }
+    pub fn set_editor_text(&mut self, text: &str) { self.st.model.editor.replace(text.into()); self.st.model_changed(0.0); }
     pub fn load_example(&mut self, name: &str) {
         let i = self.st.examples.iter().position(|e| e.name == name).expect("example");
         self.st.pending.push(Action::LoadExample(i));
     }
     pub fn run_task(&mut self, t: Task) { self.st.pending.push(Action::RunTask(t)); }
     pub fn set_task(&mut self, t: Task) { self.st.task = t; }
-    pub fn is_busy(&mut self) -> bool { self.st.run.is_some() || !self.st.exports.is_empty() || self.st.load_job.is_some() || self.st.load_due.is_some() || !self.st.pending.is_empty() }
-    pub fn status(&self) -> &ModelStatus { &self.st.status }
-    pub fn run_error(&self) -> Option<&str> { self.st.run_error.as_ref().map(|e| e.1.as_str()) }
-    pub fn steady_state(&self) -> Option<&SteadyState> { self.st.steady.as_ref() }
+    pub fn is_busy(&mut self) -> bool { self.st.runs.current.is_some() || !self.st.exports.is_empty() || self.st.model.job.is_some() || self.st.model.due.is_some() || !self.st.pending.is_empty() }
+    pub fn status(&self) -> &ModelStatus { &self.st.model.status }
+    pub fn run_error(&self) -> Option<&str> { self.st.runs.error.as_ref().map(|e| e.1.as_str()) }
+    pub fn steady_state(&self) -> Option<&SteadyState> { self.st.results.steady.as_ref() }
     /// Exactly what the Plotting tab draws.
     pub fn plotted(&self) -> Vec<workspaces::Series> {
         if self.st.task == Task::Stochastic { self.st.stochastic_series().1 } else { self.st.series().1 }
@@ -319,7 +294,7 @@ impl HwachaApp {
     /// Bring a tab to the front (tests, screenshots).
     pub fn show_tab(&mut self, t: Tab) { bring(&mut self.layout, t); }
     /// Run time varies between machines; snapshots hide it.
-    pub fn hide_run_time(&mut self) { self.st.run_ms = None; }
+    pub fn hide_run_time(&mut self) { self.st.runs.ms = None; }
     /// Help > About Hwacha (tests, snapshots).
     pub fn show_about(&mut self) { self.st.about = true; }
     /// App settings (tests); `save_settings` writes them as the Preferences dialog does.
@@ -438,7 +413,7 @@ impl State {
     #[cfg(feature = "assistant")]
     fn with_ai<R>(&mut self, egui: &egui::Context, f: impl FnOnce(&mut workspaces::ai::Assistant, &mut AppCtx) -> R) -> R {
         let theme = Theme::current(egui);
-        let State { assistant, editor, proposal, runner, .. } = self;
+        let State { assistant, model: Model { editor, .. }, proposal, runner, .. } = self;
         f(assistant, &mut AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course: Default::default(), model_info: None, graph: None, graph_settings: None, edit_model: false, model_edit: None, editor_history: (false, false), export_sbml: false })
     }
 
@@ -456,10 +431,10 @@ impl State {
         &mut self, i: usize, egui: &egui::Context, f: impl FnOnce(&mut dyn Workspace, &mut AppCtx) -> R,
     ) -> R {
         let theme = Theme::current(egui);
-        self.drawn |= 1 << i;
+        self.saving.drawn |= 1 << i;
         let time_course = if self.project.is_some() { self.request() } else { Default::default() };
-        let model_info = (self.status == ModelStatus::Loaded).then_some(self.info.as_ref()).flatten();
-        let State { workspaces, editor, proposal, runner, project, settings, fields, .. } = self;
+        let model_info = (self.model.status == ModelStatus::Loaded).then_some(self.model.info.as_ref()).flatten();
+        let State { workspaces, model: Model { editor, .. }, proposal, runner, project, settings, panel: PanelUi { fields, .. }, .. } = self;
         let before = settings.plot_bg;
         let graph = project.as_mut();
         let mut ctx = AppCtx { antimony: &editor.text, theme: &theme, proposal, runner, time_course, model_info, graph, graph_settings: Some((settings, fields)), edit_model: false, model_edit: None, editor_history: editor.history(), export_sbml: false };
@@ -538,93 +513,55 @@ impl State {
         if let Some((file, data)) = p.data.take() { p.datasets.insert(0, project::Dataset { file, data, ..Default::default() }); }
         self.settings.last_project = Some(p.id.clone());
         let _ = self.store.save_settings(&self.settings);
-        self.editor = Editor::new(p.model.clone());
+        self.model.editor = Editor::new(p.model.clone());
         for w in &mut self.workspaces { w.restore(p.workspaces.get(w.name())); }
         // the blocks as the workspaces write them now: an old or missing one is no unsaved change
         keep_states(&mut p, &self.workspaces, u64::MAX);
-        self.saved = fingerprint(&mut p);
+        self.saving.saved = fingerprint(&mut p);
         self.project = Some(p);
         self.discard_run();
         self.runner.session = Default::default();
-        (self.outcome, self.steady, self.stochastic) = (None, None, None);
-        self.fields.clear();
-        self.info = None;
+        self.results.clear();
+        self.panel.fields.clear();
+        self.model.info = None;
         self.model_changed(0.0);
-    }
-
-    /// A result goes to its tab, with the text of the model it came from.
-    fn show_result(&mut self, o: Outcome, model: String) {
-        match o {
-            Outcome::Steady(s) => (self.steady, self.steady_src) = (Some(s), model),
-            o => (self.outcome, self.outcome_src) = (Some(o), model),
-        }
     }
 
     /// Another model replaces this one: no tab may show the old one's results.
     fn clear_results(&mut self) {
-        (self.outcome, self.steady, self.stochastic) = (None, None, None);
+        self.results.clear();
         for w in &mut self.workspaces { w.clear_results(); }
     }
 
     pub(crate) fn save_now(&mut self) -> bool {
         let Some(p) = &mut self.project else { return true };
-        p.model = self.editor.text.clone();
-        let changed = keep_states(p, &self.workspaces, std::mem::take(&mut self.drawn));
+        p.model = self.model.editor.text.clone();
+        let changed = keep_states(p, &self.workspaces, std::mem::take(&mut self.saving.drawn));
         let fp = fingerprint(p);
-        if fp == self.saved && !changed { return true; }
+        if fp == self.saving.saved && !changed { return true; }
         p.updated = project::now();
         match self.store.save(p) {
-            Ok(()) => { self.saved = fingerprint(p); true }
+            Ok(()) => { self.saving.saved = fingerprint(p); true }
             // cleared: the next check tries again, even when only a workspace block changed
-            Err(e) => { self.saved.clear(); self.error("Project could not be saved", e); false }
+            Err(e) => { self.saving.saved.clear(); self.error("Project could not be saved", e); false }
         }
     }
 
     /// The editor text changed: reload the model shortly (debounced while typing).
     pub(crate) fn model_changed(&mut self, delay: f64) {
         if std::mem::take(&mut self.example_undo_hint) { self.runner.egui.request_repaint(); }
-        self.continuation = None;
-        self.run_after_load = None;
+        self.runs.continuation = None;
+        self.runs.after_load = None;
         let now = self.runner.egui.input(|i| i.time);
-        self.load_due = Some(now + delay);
-        self.status = ModelStatus::Loading;
+        self.model.due = Some(now + delay);
+        self.model.status = ModelStatus::Loading;
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if let Some(p) = &mut self.project { if p.model != self.editor.text { p.model.clone_from(&self.editor.text); } }
-        if self.load_due.is_some_and(|t| now >= t) && self.load_job.is_none() {
-            self.load_due = None;
-            let src = self.editor.text.clone();
-            self.load_job = Some(self.runner.spawn(move |c| c.session().load_model(Some(&src))));
-        } else if let Some(t) = self.load_due { ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0))); }
-        if let Some(r) = self.load_job.as_mut().and_then(Job::take) {
-            self.load_job = None;
-            if self.load_due.is_none() {
-                match r {
-                    Ok(info) => { self.status = ModelStatus::Loaded; self.model_loaded(info); }
-                    // the last good model's variables no longer apply; project sliders and selection stay for recovery
-                    Err(e) => { self.status = ModelStatus::Error(e); self.info = None; }
-                }
-                if let Some((task, reset, slider_refresh)) = self.run_after_load.take() { self.start_run(task, reset, slider_refresh); }
-            }
-        }
-        if let Some(running) = &mut self.run {
-            for v in running.job.progress.try_iter() {
-                if let (Some(d), Some(t)) = (v["done"].as_u64(), v["total"].as_u64()) { self.progress = Some((d, t)); }
-            }
-            let ms = running.job.elapsed().as_secs_f64() * 1e3;
-            if let Some(r) = running.job.take() {
-                let running = self.run.take().unwrap();
-                self.progress = None;
-                if running.task != Task::Stochastic { self.run_ms = Some(ms); }
-                match r {
-                    Ok(o) => self.finished(o, running),
-                    Err(e) => { self.run_error = Some((running.task, e.clone())); self.error("Simulation failed", e); }
-                }
-                if let Some((reset, slider_refresh)) = self.rerun.take() { self.start_run(Task::TimeCourse, reset, slider_refresh); }
-            }
-        }
+        if let Some(p) = &mut self.project { if p.model != self.model.editor.text { p.model.clone_from(&self.model.editor.text); } }
+        self.poll_load(ctx, now);
+        self.poll_run();
         for (mut job, path) in std::mem::take(&mut self.exports) {
             match job.take() {
                 None => self.exports.push((job, path)),
@@ -635,11 +572,30 @@ impl State {
                 }
             }
         }
-        if now - self.last_save_check > 1.0 {
-            self.last_save_check = now;
+        if now - self.saving.checked > 1.0 {
+            self.saving.checked = now;
             self.save_now();
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    fn poll_load(&mut self, ctx: &egui::Context, now: f64) {
+        if self.model.due.is_some_and(|t| now >= t) && self.model.job.is_none() {
+            self.model.due = None;
+            let src = self.model.editor.text.clone();
+            self.model.job = Some(self.runner.spawn(move |c| c.session().load_model(Some(&src))));
+        } else if let Some(t) = self.model.due { ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0))); }
+        if let Some(r) = self.model.job.as_mut().and_then(Job::take) {
+            self.model.job = None;
+            if self.model.due.is_none() {
+                match r {
+                    Ok(info) => { self.model.status = ModelStatus::Loaded; self.model_loaded(info); }
+                    // the last good model's variables no longer apply; project sliders and selection stay for recovery
+                    Err(e) => { self.model.status = ModelStatus::Error(e); self.model.info = None; }
+                }
+                if let Some((task, reset, slider_refresh)) = self.runs.after_load.take() { self.start_run(task, reset, slider_refresh); }
+            }
+        }
     }
 
     fn model_loaded(&mut self, info: ModelInfo) {
@@ -673,157 +629,10 @@ impl State {
         } else {
             // a range the user did not change follows the parameter's new value
             let value = |set: &[(String, String, f64)]| set.iter().find(|s| s.0 == p.scan.parameter).map(|s| range_for(s.2));
-            let old = self.info.as_ref().and_then(|i| value(&sim::settable(i)));
+            let old = self.model.info.as_ref().and_then(|i| value(&sim::settable(i)));
             if old == Some((p.scan.min, p.scan.max)) && let Some(new) = value(&set) { (p.scan.min, p.scan.max) = new; }
         }
-        self.info = Some(info);
-    }
-
-    /// The selection the engine gets (empty project selection uses the model defaults).
-    pub(crate) fn selection(&self) -> Vec<String> {
-        let p = self.project.as_ref().unwrap();
-        if !p.selection.is_empty() {
-            let s: Vec<String> = p.selection.iter().filter(|s| !s.is_empty()).cloned().collect();
-            // An empty request would resolve to the model defaults instead of time only.
-            return if s.is_empty() { vec!["time".into()] } else { s };
-        }
-        self.info.as_ref().map(sim::default_variables).unwrap_or_default()
-    }
-
-    pub(crate) fn request(&self) -> hwacha_engine::TimeCourseRequest {
-        let p = self.project.as_ref().unwrap();
-        let tc = &p.time_course;
-        let mut sel = self.selection();
-        if p.x_axis != "time" && !sel.contains(&p.x_axis) { sel.push(p.x_axis.clone()); }
-        for v in self.traj.iter().flatten() { if v != "time" && !sel.contains(v) { sel.push(v.clone()); } }
-        hwacha_engine::TimeCourseRequest {
-            start_time: tc.start, end_time: tc.end, number_of_points: tc.points, selection_list: sel,
-            reset_initial_conditions: tc.reset,
-            variable_values: p.sliders.iter().filter(|s| s.value != s.model_value).map(|s| (s.name.clone(), s.value)).collect(),
-            parameter_scan_options: None,
-            stochastic: None,
-            integrator: tc.solver.clone(),
-        }
-    }
-
-    /// Start a run of `task` (one at a time; a slider move while running queues one re-run).
-    pub(crate) fn start(&mut self, task: Task) {
-        self.start_run(task, false, false);
-    }
-
-    pub(crate) fn start_run(&mut self, task: Task, reset: bool, slider_refresh: bool) {
-        let Some(p) = &self.project else { return };
-        if task == Task::History { return; }
-        // Resolve the default variables and slider metadata before building a request for a new or restored model.
-        if self.status == ModelStatus::Loading {
-            self.run_after_load = Some((task, reset, slider_refresh));
-            return;
-        }
-        if self.run.is_some() {
-            if task == Task::TimeCourse {
-                let (queued_reset, queued_slider) = self.rerun.unwrap_or((false, true));
-                self.rerun = Some((queued_reset || reset, queued_slider && slider_refresh));
-            }
-            return;
-        }
-        let src = self.editor.text.clone();
-        let model = src.clone();
-        let mut req = self.request();
-        req.reset_initial_conditions |= reset;
-        let mut settings = project::RunSettings {
-            time_course: p.time_course.clone(), sliders: p.sliders.clone(),
-            selection: p.selection.clone(), x_axis: p.x_axis.clone(), trajectory: self.traj.clone(),
-            scan: (task == Task::Scan).then(|| p.scan.clone()), stochastic: None, continuation: None,
-            steady_state: (task == Task::Steady || task == Task::Scan && p.scan.steady).then(|| p.steady_state.clone()),
-        };
-        settings.time_course.reset = req.reset_initial_conditions;
-        self.run_error = None;
-        let job = match task {
-            Task::TimeCourse => {
-                let state = self.take_continuation(task, req.reset_initial_conditions);
-                self.runner.spawn(move |c| sim::run_time_course(c, &src, req, true, state.as_deref())
-                    .map(|(o, state)| RunOutput::Deterministic(o, state)))
-            }
-            Task::Stochastic => {
-                let (time, st) = match p.stochastic.run_settings() {
-                    Ok(parsed) => parsed,
-                    Err(e) => { self.error("Stochastic run not started", e); return; }
-                };
-                let req = hwacha_engine::TimeCourseRequest {
-                    selection_list: req.selection_list, variable_values: req.variable_values,
-                    ..stochastic::request(time.start, time.end, time.points, st.repeats, st.seed)
-                };
-                settings.time_course = time;
-                let events = !st.fixed_grid;
-                self.progress = Some((0, st.repeats as u64));
-                settings.stochastic = Some(st);
-                self.runner.spawn(move |c| stochastic::run(c, &src, req, stochastic::TRACES, events).map(RunOutput::Stochastic))
-            }
-            Task::Steady => {
-                let r = hwacha_engine::SteadyStateRequest { variable_values: req.variable_values.clone(), parameter_scan_options: None, solver: p.steady_state.clone() };
-                self.runner.spawn(move |c| sim::steady_state(c, &src, &r).map(|o| RunOutput::Deterministic(o, None)))
-            }
-            Task::Scan => {
-                let s = p.scan.clone();
-                let steady = p.steady_state.clone();
-                let values = if s.use_list { sim::parse_list(&s.list) } else { sim::scan_values(s.min, s.max, s.count, s.log) };
-                let values = match values { Ok(v) => v, Err(e) => { self.run_error = Some((Task::Scan, e.clone())); self.error("Parameter scan not started", e); return; } };
-                if s.steady { req.selection_list = self.selection(); }
-                let state = self.take_continuation(task, s.steady || req.reset_initial_conditions);
-                self.runner.spawn(move |c| sim::run_scan(c, &src, req, &s, &steady, &values, true, state.as_deref())
-                    .map(|(o, state)| RunOutput::Deterministic(o, state)))
-            }
-            Task::History => unreachable!(),
-        };
-        self.run = Some(Running { job, task, model, settings, slider_refresh });
-    }
-
-    fn take_continuation(&mut self, task: Task, reset: bool) -> Option<String> {
-        self.continuation.take().filter(|(saved_task, _)| *saved_task == task && !reset).map(|(_, state)| state)
-    }
-
-    fn finished(&mut self, output: RunOutput, Running { task, model, mut settings, .. }: Running) {
-        let (kind, result) = match output {
-            RunOutput::Deterministic(o, continuation) => {
-                settings.continuation = continuation;
-                let entry = (o.kind().into(), Some(o.clone()));
-                self.show_result(o, model.clone());
-                entry
-            }
-            RunOutput::Stochastic(tc) => {
-                let st = settings.stochastic.as_mut().unwrap();
-                st.seed = tc.seed.unwrap_or(st.seed);
-                self.stochastic = Some((tc, settings.clone(), model.clone()));
-                ("Stochastic".into(), None)
-            }
-        };
-        let p = self.project.as_mut().unwrap();
-        p.history.insert(0, project::HistoryEntry { kind, when: project::now(), model, result, settings: Some(settings) });
-        p.history.truncate(25);
-        self.saved.clear();
-        if self.task == task {
-            self.focus_tab = Some(if task == Task::Steady { Tab::Steady } else { Tab::Plot });
-        }
-    }
-
-    /// Drop the current run. Its thread keeps the old session until it ends, so what comes next gets a new one.
-    fn abandon_run(&mut self) {
-        let Some(r) = self.run.take() else { return };
-        r.job.cancel();
-        self.runner.session = Default::default();
-    }
-
-    fn discard_run(&mut self) {
-        crate::bridge_actions::run_stopped(self);
-        self.abandon_run();
-        self.load_job = None;
-        self.load_due = None;
-        self.run_after_load = None;
-        self.rerun = None;
-        self.progress = None;
-        self.run_error = None;
-        // a change offered for, or a new name typed for, what was open must not land on what opens next
-        (self.proposal, self.renaming) = (None, None);
+        self.model.info = Some(info);
     }
 
     fn take_focus_tab(&mut self) -> Option<Tab> { self.focus_tab.take() }
@@ -853,7 +662,7 @@ impl State {
             Action::BioModels => self.biomodels.open = true,
             Action::ExportAnt => {
                 let name = self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
-                save_file(self, "Antimony", &["ant"], &format!("{name}.ant"), || Ok(self.editor.text.clone().into_bytes()));
+                save_file(self, "Antimony", &["ant"], &format!("{name}.ant"), || Ok(self.model.editor.text.clone().into_bytes()));
             }
             Action::Export(kind) => {
                 let name = self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
@@ -926,9 +735,9 @@ impl State {
             Action::Stop if self.ws_view.is_some_and(|i| self.workspaces[i].running()) => self.workspaces[self.ws_view.unwrap()].stop(),
             Action::Stop => {
                 crate::bridge_actions::run_stopped(self);
-                self.rerun = None;
-                self.run_after_load = None;
-                match &self.run {
+                self.runs.rerun = None;
+                self.runs.after_load = None;
+                match &self.runs.current {
                     // the ODE integrator and the steady-state solver have no cancel point: abandon, discard the result
                     Some(r) if matches!(r.task, Task::Steady | Task::TimeCourse) => {
                         self.abandon_run();
@@ -980,17 +789,17 @@ impl State {
                     continuation = s.continuation.map(|state| (task, state));
                     self.task = task;
                     self.runner.session = Default::default();
-                    self.info = None;
-                    self.fields.clear();
+                    self.model.info = None;
+                    self.panel.fields.clear();
                 }
                 self.discard_run();
-                if h.model != self.editor.text { self.clear_results(); }
-                self.editor.replace(h.model.clone());
+                if h.model != self.model.editor.text { self.clear_results(); }
+                self.model.editor.replace(h.model.clone());
                 self.model_changed(0.0);
-                self.continuation = continuation;
+                self.runs.continuation = continuation;
                 match h.result {
-                    Some(o) => self.show_result(o, h.model),
-                    None => self.stochastic = None,
+                    Some(o) => self.results.show(o, h.model),
+                    None => self.results.stochastic = None,
                 }
                 leave_workspace(layout);
                 layout.activate(&if task == Task::Steady { Tab::Steady } else { Tab::Plot });
@@ -1008,7 +817,7 @@ impl State {
             }
             Action::AddExample => {
                 let name = self.project.as_ref().map_or("Model".into(), |p| p.name.clone());
-                if let Err(e) = self.store.add_example(&name, &self.editor.text) {
+                if let Err(e) = self.store.add_example(&name, &self.model.editor.text) {
                     self.error("Could not add the example", e.to_string());
                 }
             }
@@ -1027,7 +836,7 @@ impl State {
         use hwacha_engine::serde_json::json;
         let p = self.project.as_ref().unwrap();
         if kind == "python" && self.task == Task::Stochastic
-            && let Some((result, settings, model)) = &self.stochastic
+            && let Some((result, settings, model)) = &self.results.stochastic
             && let Some(run) = &settings.stochastic
         {
             let time = &settings.time_course;
@@ -1038,14 +847,14 @@ impl State {
                 "selections": selections, "stochastic": {"seed": run.seed, "repeats": result.replicates.unwrap_or(run.repeats),
                     "fixedGrid": run.fixed_grid}, "values": values})));
         }
-        let model = crate::panels::slider_model_text(p, &self.editor.text)?.unwrap_or_else(|| self.editor.text.clone());
+        let model = crate::panels::slider_model_text(p, &self.model.editor.text)?.unwrap_or_else(|| self.model.editor.text.clone());
         Ok((model, json!({"startTime": p.time_course.start, "endTime": p.time_course.end,
             "numberOfPoints": p.time_course.points, "selections": self.selection(), "integrator": p.time_course.solver})))
     }
 
     /// One export's bytes, made on a worker thread.
     pub(crate) fn export_job(&self, kind: &'static str) -> Job<Vec<u8>> {
-        if kind == "python" && self.task == Task::Stochastic && self.stochastic.is_none() {
+        if kind == "python" && self.task == Task::Stochastic && self.results.stochastic.is_none() {
             return self.runner.spawn(|_| Err(hwacha_engine::Error::value("Run a stochastic simulation to export its Python script.")));
         }
         let (src, payload) = match self.export_model(kind) {
@@ -1082,9 +891,9 @@ impl State {
         &mut self, text: String, preset: Option<(f64, f64, usize)>, x_axis: Option<&str>,
         layout: &mut DockLayout<Tab>, ctx: &egui::Context,
     ) {
-        let replaced = self.editor.text != text;
-        self.editor.replace(text);
-        self.editor.top = true;
+        let replaced = self.model.editor.text != text;
+        self.model.editor.replace(text);
+        self.model.editor.top = true;
         if let Some(p) = &mut self.project {
             if let Some((start, end, points)) = preset {
                 (p.time_course.start, p.time_course.end, p.time_course.points) = (start, end, points);
@@ -1093,8 +902,8 @@ impl State {
             p.selection.clear();
             p.scan.parameter.clear(); // chosen again, with its range, when the model loads
         }
-        self.info = None; // the old model's variables no longer apply
-        self.fields.clear();
+        self.model.info = None; // the old model's variables no longer apply
+        self.panel.fields.clear();
         // nor do its results: no tab may show the previous model's run (#26)
         self.discard_run();
         self.clear_results();
@@ -1118,7 +927,7 @@ impl State {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let has = self.project.is_some();
-        let running = self.run.is_some();
+        let running = self.runs.current.is_some();
         // ⌘↵ and ⌘. act on the panel in use
         let (can_run, can_stop) = match self.ws_view {
             Some(i) => { let w = &mut self.workspaces[i]; let busy = w.running(); (w.can_run() && !busy, busy || running) }
@@ -1175,11 +984,11 @@ impl State {
                 if ui.add(MenuItem::new("SBML…").enabled(has)).clicked() { out.push(Action::Export("sbml")); }
                 if ui.add(MenuItem::new("SED-ML…").enabled(has)).on_hover_text("The current time-course settings as a SED-ML experiment").clicked() { out.push(Action::Export("sedml")); }
                 if ui.add(MenuItem::new("COMBINE archive (.omex)…").enabled(has)).on_hover_text("SBML model plus SED-ML experiment in one archive").clicked() { out.push(Action::Export("omex")); }
-                if ui.add(MenuItem::new("Python script (.py)…").enabled(has && (self.task != Task::Stochastic || self.stochastic.is_some())))
+                if ui.add(MenuItem::new("Python script (.py)…").enabled(has && (self.task != Task::Stochastic || self.results.stochastic.is_some())))
                     .on_hover_text("Reproduce the simulation in Python with tellurium")
                     .clicked() { out.push(Action::Export("python")); }
-                let table = if self.task == Task::Stochastic { self.stochastic.is_some() }
-                    else { self.outcome.as_ref().and_then(Outcome::table).is_some() };
+                let table = if self.task == Task::Stochastic { self.results.stochastic.is_some() }
+                    else { self.results.outcome.as_ref().and_then(Outcome::table).is_some() };
                 if ui.add(MenuItem::new("Results as CSV…").enabled(table)).clicked() { out.push(Action::ExportCsv); }
                 if ui.add(MenuItem::new("Plot as PNG…").enabled(table)).clicked() { out.push(Action::ExportPng); }
                 if ui.add(MenuItem::new("Plot as PDF…").enabled(table)).on_hover_text("Vector PDF of the plot in view").clicked() { out.push(Action::ExportPdf); }
@@ -1274,8 +1083,8 @@ impl State {
                 ui.separator();
                 // a workspace's run goes on while another panel is open: say so here
                 let busy: Vec<String> = self.workspaces.iter_mut().filter_map(|w| w.running().then(|| w.tab_label().to_string())).collect();
-                let (txt, col) = match &self.status {
-                    _ if self.run.is_some() => ("Simulating".to_string(), pal.focus),
+                let (txt, col) = match &self.model.status {
+                    _ if self.runs.current.is_some() => ("Simulating".to_string(), pal.focus),
                     _ if !busy.is_empty() => (format!("Running {}", busy.join(", ")), pal.focus),
                     ModelStatus::Empty => (String::new(), pal.text_muted),
                     ModelStatus::Loading => ("Model Loading".into(), pal.text_muted),
@@ -1292,7 +1101,7 @@ impl State {
                 ui.separator();
                 ui.label(RichText::new("Nitro").color(pal.text_muted)).on_hover_text("RoadRunner Nitro runs inside this process");
                 ui.add(Indicator::new(IndicatorState::On));
-                if let Some(ms) = self.run_ms {
+                if let Some(ms) = self.runs.ms {
                     ui.separator();
                     ui.label(RichText::new(format!("Last run {}", fmt_ms(ms))).color(pal.text_muted).monospace());
                 }
@@ -1300,7 +1109,7 @@ impl State {
                 if let Some(text) = status {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let r = ui.add(egui::Label::new(text).truncate());
-                        if let ModelStatus::Error(e) = &self.status { r.on_hover_text(e); }
+                        if let ModelStatus::Error(e) = &self.model.status { r.on_hover_text(e); }
                     });
                 }
             });
@@ -1432,7 +1241,7 @@ impl State {
             let mut apply = false;
             Modal::new("proposal", &mut keep).heading(format!("Proposed model change: {}", prop.title)).max_width(820.0).show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
-                    for (tag, line) in diff_lines(&self.editor.text, &prop.text) {
+                    for (tag, line) in diff_lines(&self.model.editor.text, &prop.text) {
                         let (c, bg) = match tag { '+' => (pal.success, pal.success.gamma_multiply(0.12)), '-' => (pal.danger, pal.danger.gamma_multiply(0.12)), _ => (pal.text_muted, egui::Color32::TRANSPARENT) };
                         ui.label(RichText::new(format!("{tag} {line}")).monospace().color(c).background_color(bg));
                     }
@@ -1443,7 +1252,7 @@ impl State {
                     if ui.add(Button::new("Discard").outline()).clicked() { self.proposal = None; }
                 });
             });
-            if apply { self.editor.replace(prop.text); self.model_changed(0.0); self.proposal = None; }
+            if apply { self.model.editor.replace(prop.text); self.model_changed(0.0); self.proposal = None; }
             if !keep { self.proposal = None; }
         }
     }
@@ -1670,7 +1479,7 @@ mod tests {
             loop {
                 h.step();
                 let app = h.state().as_ref().unwrap();
-                assert!(app.st.run.is_some(), "the first run must still be active");
+                assert!(app.st.runs.current.is_some(), "the first run must still be active");
                 assert!(!client.is_finished(), "the second run must wait");
                 if app.st.bridge.has_queued_call() { break; }
                 assert!(Instant::now() < deadline, "the second run did not reach the queue");

@@ -5,7 +5,7 @@
 - It speaks JSON-RPC 2.0 over stdio, one JSON message per line. The app bridge connects to the open window on localhost.
 - It calls the same feature registry as the app (`app/src/registry.rs`) in process, so results match the GUI.
 - It opens no window and needs no Python.
-- The code is in `app/src/mcp.rs` and the test is in `app/tests/mcp.rs`.
+- The code is in `app/src/mcp.rs` (protocol and calls), `app/src/mcp/tools.rs` (the tool table) and `app/src/mcp/app_bridge.rs` (the `app_*` tools), and the test is in `app/tests/mcp.rs`.
 
 ```sh
 hwacha mcp [--root DIR] [--safe]

@@ -71,5 +71,5 @@ Hwacha is desktop only today. This section says what already works for a later b
 | `std::time::Instant`: `calibration/src/lib.rs:28`, `calibration/src/nitro.rs:24`, `pathway/src/lib.rs:791`, `ai/src/router.rs:186,208` | Compiles, but panics at run time in the browser. | `web-time`. It is not in the engine tree yet, so it is not added now. |
 | Project storage: `app/src/project.rs:64` | `directories` and `std::fs` have no browser filesystem. | eframe storage or browser `localStorage`, as `pd-app` does. |
 | File dialogs: `app/src/app.rs:446,457,552,861`, `workspaces/calibration.rs:276,287,301`, `workspaces/bifurcation.rs:202`, `workspaces/validation.rs:127,137` | `rfd::FileDialog` (blocking) does not exist on wasm32. | `rfd::AsyncFileDialog`, as `pd-app` does. |
-| MCP over stdin: `app/src/mcp.rs:41` | No stdin in a browser. | Leave it out of a web build. |
+| MCP over stdin: `app/src/mcp.rs`, `serve` | No stdin in a browser. | Leave it out of a web build. |
 | Local model server: `ai/src/lib.rs:530,539` | Starts a child process. | Leave it out of a web build. |

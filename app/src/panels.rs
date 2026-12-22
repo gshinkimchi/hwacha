@@ -1,4 +1,5 @@
 //! Task panel (left), Model tab (editor + sliders) and the Results tabs.
+use crate::jobs::Job;
 use crate::app::{Action, CopyFeedback, ModelStatus, NumField, State, Task, ago, range_for, save_file};
 use crate::sim::{self, Outcome};
 use crate::workspaces::stochastic;
@@ -496,15 +497,38 @@ pub(crate) fn section(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(12.0).color(Theme::current(ui.ctx()).palette.text_muted));
 }
 
+/// What the panels keep between frames that belongs to no project.
+pub(crate) struct PanelUi {
+    pub(crate) fields: HashMap<String, NumField>,
+    var_filter: String,
+    var_group: usize,
+    slider_filter: String,
+    add_slider: String,
+    decimals: usize,
+    /// Text View's Python view: (model + settings it was made from, the export.python job).
+    python: Option<(String, Job<Vec<u8>>)>,
+    text_python: bool,
+    /// Text View: selected rows and the shift-click anchor.
+    text_sel: std::collections::BTreeSet<usize>,
+    text_anchor: usize,
+}
+
+impl Default for PanelUi {
+    fn default() -> Self {
+        PanelUi { fields: HashMap::new(), var_filter: String::new(), var_group: 1, slider_filter: String::new(), add_slider: String::new(), decimals: 4,
+                  python: None, text_python: false, text_sel: Default::default(), text_anchor: 0 }
+    }
+}
+
 impl State {
     pub(crate) fn task_panel(&mut self, ui: &mut egui::Ui) {
         let pal = Theme::current(ui.ctx()).palette;
         // the panel is chosen on the toolbar (#4)
         if self.task != Task::History {
-            let slider_refresh = self.task == Task::TimeCourse && self.run.as_ref().is_some_and(|r| r.slider_refresh);
-            if self.run.is_some() && !slider_refresh {
+            let slider_refresh = self.task == Task::TimeCourse && self.runs.current.as_ref().is_some_and(|r| r.slider_refresh);
+            if self.runs.current.is_some() && !slider_refresh {
                 if crate::jobs::stop_clicked(&ui.add(Button::icon_text(glyphs::STOP, "Stop").accent(Accent::Red).full_width()).on_hover_text("Cancel the run (⌘.)")) { self.push(Action::Stop); }
-                if let Some((d, t)) = self.progress { ui.add(ProgressBar::new(d as f32 / t as f32).text(format!("{d} of {t}"))); }
+                if let Some((d, t)) = self.runs.progress { ui.add(ProgressBar::new(d as f32 / t as f32).text(format!("{d} of {t}"))); }
             } else {
                 let label = match self.task { Task::TimeCourse => "Simulate", Task::Stochastic => "Run stochastic", Task::Steady => "Compute", _ => "Run Scan" };
                 let button = Button::icon_text(glyphs::PLAY, label).full_width().enabled(!slider_refresh);
@@ -522,12 +546,12 @@ impl State {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.task {
             Task::TimeCourse => { self.time_fields(ui, "tc"); self.y_axis(ui, true); }
             Task::Stochastic => {
-                let seed = self.stochastic.as_ref().and_then(|(t, _, _)| t.seed);
-                self.project.as_mut().unwrap().stochastic.controls(ui, self.run.is_some(), seed);
+                let seed = self.results.stochastic.as_ref().and_then(|(t, _, _)| t.seed);
+                self.project.as_mut().unwrap().stochastic.controls(ui, self.runs.current.is_some(), seed);
                 self.y_axis(ui, true);
             }
             Task::Steady => {
-                if let Some(p) = &mut self.project { steady_heading(ui, "Steady state", &mut self.fields, &mut p.steady_state); }
+                if let Some(p) = &mut self.project { steady_heading(ui, "Steady state", &mut self.panel.fields, &mut p.steady_state); }
                 ui.label(RichText::new("Finds the steady state from the model's starting values (with slider values applied), then the eigenvalues, Jacobian and control coefficients.").color(pal.text_muted));
             }
             Task::Scan => self.scan_panel(ui),
@@ -538,18 +562,18 @@ impl State {
     fn time_fields(&mut self, ui: &mut egui::Ui, key: &str) {
         let Some(p) = &mut self.project else { return };
         let tc = &mut p.time_course;
-        if key == "tc" { simulation_heading(ui, &mut self.fields, &mut tc.solver, true); }
+        if key == "tc" { simulation_heading(ui, &mut self.panel.fields, &mut tc.solver, true); }
         let w = ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).floor();
         let (start, end) = (tc.start, tc.end);
         ui.horizontal_top(|ui| {
-            num_field(ui, &mut self.fields, &format!("{key}.start"), "Start Time", w, &mut tc.start, false, |v| {
+            num_field(ui, &mut self.panel.fields, &format!("{key}.start"), "Start Time", w, &mut tc.start, false, |v| {
                 if !(0.0..=1e7).contains(&v) { Err("Must be between 0 and 10,000,000".into()) } else if v >= end { Err(format!("Must be below End Time ({})", num(end))) } else { Ok(()) }
             });
-            num_field(ui, &mut self.fields, &format!("{key}.end"), "End Time", w, &mut tc.end, false, |v| {
+            num_field(ui, &mut self.panel.fields, &format!("{key}.end"), "End Time", w, &mut tc.end, false, |v| {
                 if !(0.0..=1e7).contains(&v) { Err("Must be between 0 and 10,000,000".into()) } else if v <= start { Err(format!("Must be above Start Time ({})", num(start))) } else { Ok(()) }
             });
             let mut pts = tc.points as f64;
-            if num_field(ui, &mut self.fields, &format!("{key}.points"), "Points", w, &mut pts, true, |v| {
+            if num_field(ui, &mut self.panel.fields, &format!("{key}.points"), "Points", w, &mut pts, true, |v| {
                 if v < 2.0 { Err("Must be at least 2".into()) } else if v > 1e7 { Err("Must be at most 10,000,000".into()) } else { Ok(()) }
             }) { tc.points = pts as usize; }
         });
@@ -559,8 +583,8 @@ impl State {
 
     /// X Axis (time course only) and the grouped Y Axis list (§7.1).
     pub(crate) fn y_axis(&mut self, ui: &mut egui::Ui, x_axis: bool) {
-        let Some(info) = &self.info else {
-            if let ModelStatus::Error(_) = self.status { ui.label(RichText::new("Fix the model error to choose variables.").color(Theme::current(ui.ctx()).palette.text_muted)); }
+        let Some(info) = &self.model.info else {
+            if let ModelStatus::Error(_) = self.model.status { ui.label(RichText::new("Fix the model error to choose variables.").color(Theme::current(ui.ctx()).palette.text_muted)); }
             return;
         };
         let groups = sim::variable_groups(info);
@@ -575,12 +599,12 @@ impl State {
         let mut names = vec![(0usize, "All".to_string())];
         names.extend(groups.iter().enumerate().filter(|g| !g.1.1.is_empty()).map(|(i, g)| (i + 1, g.0.to_string())));
         // Fall back to All when the chosen group is absent, so ODE-only models show their defaults.
-        if !names.iter().any(|n| n.0 == self.var_group) { self.var_group = 0; }
-        ui.add(Select::new("show", &mut self.var_group).options(names).label("Show").width(ui.available_width()));
-        ui.add(TextInput::new(&mut self.var_filter).hint("Variable Name").desired_width(ui.available_width()).id_salt("varfilter")).accessible_name("Filter variables");
-        let f = self.var_filter.to_lowercase();
+        if !names.iter().any(|n| n.0 == self.panel.var_group) { self.panel.var_group = 0; }
+        ui.add(Select::new("show", &mut self.panel.var_group).options(names).label("Show").width(ui.available_width()));
+        ui.add(TextInput::new(&mut self.panel.var_filter).hint("Variable Name").desired_width(ui.available_width()).id_salt("varfilter")).accessible_name("Filter variables");
+        let f = self.panel.var_filter.to_lowercase();
         let shown: Vec<(usize, Vec<String>)> = groups.iter().enumerate()
-            .filter(|(i, _)| self.var_group == 0 || self.var_group == i + 1)
+            .filter(|(i, _)| self.panel.var_group == 0 || self.panel.var_group == i + 1)
             .map(|(i, g)| (i, g.1.iter().filter(|v| v.to_lowercase().contains(&f)).cloned().collect::<Vec<_>>()))
             .filter(|g| !g.1.is_empty()).collect();
         let before = if p.selection.is_empty() { sim::default_variables(info) } else { p.selection.clone() };
@@ -620,12 +644,12 @@ impl State {
     }
 
     fn scan_panel(&mut self, ui: &mut egui::Ui) {
-        let set = self.info.as_ref().map(sim::settable).unwrap_or_default();
+        let set = self.model.info.as_ref().map(sim::settable).unwrap_or_default();
         {
             let Some(p) = &mut self.project else { return };
             // the solver the scan runs: the ODE one (shared with Time Course) or the steady-state one (shared with Steady State)
-            if p.scan.steady { steady_heading(ui, "Simulation", &mut self.fields, &mut p.steady_state); }
-            else { simulation_heading(ui, &mut self.fields, &mut p.time_course.solver, true); }
+            if p.scan.steady { steady_heading(ui, "Simulation", &mut self.panel.fields, &mut p.steady_state); }
+            else { simulation_heading(ui, &mut self.panel.fields, &mut p.time_course.solver, true); }
             let mut mode = p.scan.steady as usize;
             ui.add(SegmentedControl::new(&mut mode, ["Time Course", "Steady State"]).fill().id_salt("scanmode"));
             p.scan.steady = mode == 1;
@@ -645,12 +669,12 @@ impl State {
             let w = ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).floor();
             let (lo, hi, log) = (s.min, s.max, s.log);
             ui.horizontal_top(|ui| {
-                num_field(ui, &mut self.fields, "scan.min", "Min", w, &mut s.min, false, |v| {
+                num_field(ui, &mut self.panel.fields, "scan.min", "Min", w, &mut s.min, false, |v| {
                     if v >= hi { Err(format!("Min must be below Max ({})", num(hi))) } else if log && v <= 0.0 { Err("Min must be above 0 on a log scale".into()) } else { Ok(()) }
                 });
-                num_field(ui, &mut self.fields, "scan.max", "Max", w, &mut s.max, false, |v| if v <= lo { Err(format!("Max must be above Min ({})", num(lo))) } else { Ok(()) });
+                num_field(ui, &mut self.panel.fields, "scan.max", "Max", w, &mut s.max, false, |v| if v <= lo { Err(format!("Max must be above Min ({})", num(lo))) } else { Ok(()) });
                 let mut n = s.count as f64;
-                if num_field(ui, &mut self.fields, "scan.count", "Values", w, &mut n, true, |v| if !(2.0..=1000.0).contains(&v) { Err("Use a whole number, 2 to 1000 values".into()) } else { Ok(()) }) { s.count = n as usize; }
+                if num_field(ui, &mut self.panel.fields, "scan.count", "Values", w, &mut n, true, |v| if !(2.0..=1000.0).contains(&v) { Err("Use a whole number, 2 to 1000 values".into()) } else { Ok(()) }) { s.count = n as usize; }
             });
             ui.add(Checkbox::new(&mut s.log, "Use logarithmic distribution"));
         }
@@ -694,7 +718,7 @@ impl State {
             let undo = ui.ctx().format_shortcut(&crate::editor::UNDO);
             ui.label(RichText::new(format!("Example loaded. {undo} brings your model back.")).small().color(pal.text_muted));
         }
-        let err = if let ModelStatus::Error(e) = &self.status { Some(e.clone()) } else { None };
+        let err = if let ModelStatus::Error(e) = &self.model.status { Some(e.clone()) } else { None };
         if let Some(e) = &err {
             let line = sim::error_line(e);
             let title = match line { Some(l) => format!("Model error on line {l}"), None => "Model error".into() };
@@ -705,17 +729,17 @@ impl State {
         }
         let line = err.as_deref().and_then(sim::error_line);
         egui::Frame::NONE.fill(pal.input_bg).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-            if self.editor.ui(ui, line, self.settings.editor_font.clamp(8.0, 32.0)) { self.model_changed(0.4); }
+            if self.model.editor.ui(ui, line, self.settings.editor_font.clamp(8.0, 32.0)) { self.model_changed(0.4); }
         });
     }
 
     fn sliders(&mut self, ui: &mut egui::Ui) {
         let pal = Theme::current(ui.ctx()).palette;
         let (mut rerun, mut reload, mut hide) = (false, false, false);
-        let scanned = match &self.outcome { Some(Outcome::Scan { .. }) if self.task != Task::Stochastic => self.project.as_ref().map(|p| p.scan.parameter.clone()), _ => None };
-        let addable: Vec<(String, String, f64)> = self.info.as_ref().map(sim::slidable).unwrap_or_default().into_iter()
+        let scanned = match &self.results.outcome { Some(Outcome::Scan { .. }) if self.task != Task::Stochastic => self.project.as_ref().map(|p| p.scan.parameter.clone()), _ => None };
+        let addable: Vec<(String, String, f64)> = self.model.info.as_ref().map(sim::slidable).unwrap_or_default().into_iter()
             .filter(|(n, _, _)| !self.project.as_ref().unwrap().sliders.iter().any(|s| &s.name == n)).collect();
-        let ok = !matches!(self.status, ModelStatus::Error(_));
+        let ok = !matches!(self.model.status, ModelStatus::Error(_));
         let Some(p) = &mut self.project else { return };
         ui.horizontal(|ui| {
             ui.label(RichText::new("Sliders").strong().size(12.0).color(pal.text_muted));
@@ -725,7 +749,7 @@ impl State {
                     for s in &mut p.sliders { s.value = s.model_value; }
                     rerun = true;
                 }
-                ui.add(TextInput::new(&mut self.slider_filter).hint("Filter parameters…").desired_width(ui.available_width()).id_salt("sfilter")).accessible_name("Filter sliders");
+                ui.add(TextInput::new(&mut self.panel.slider_filter).hint("Filter parameters…").desired_width(ui.available_width()).id_salt("sfilter")).accessible_name("Filter sliders");
             });
         });
         if !ok && !p.sliders.is_empty() { ui.label(RichText::new("Sliders of the last model that loaded; fix the model error to use them.").color(pal.text_muted)); }
@@ -734,27 +758,27 @@ impl State {
             // wrapped, not right-aligned: in a narrow pane a right-aligned button overlapped Add
             ui.horizontal_wrapped(|ui| {
                 if !addable.is_empty() {
-                    if !addable.iter().any(|a| a.0 == self.add_slider) { self.add_slider = addable[0].0.clone(); }
+                    if !addable.iter().any(|a| a.0 == self.panel.add_slider) { self.panel.add_slider = addable[0].0.clone(); }
                     // a narrow pane keeps the row on one line without the words
                     let room = ui.available_width();
                     if room > 400.0 { ui.label(RichText::new("Add a slider for").color(pal.text_muted)); }
-                    ui.add(Select::new("addslider", &mut self.add_slider).options(addable.iter().map(|(n, l, _)| (n.clone(), l.clone()))).width((room - 130.0).clamp(100.0, 180.0)))
+                    ui.add(Select::new("addslider", &mut self.panel.add_slider).options(addable.iter().map(|(n, l, _)| (n.clone(), l.clone()))).width((room - 130.0).clamp(100.0, 180.0)))
                         .accessible_name("Value to add a slider for");
                     let add = ui.add(Button::icon(glyphs::PLUS, "Add slider").outline()).clicked();
                     let all = ui.add(Button::new("Add All").outline()).clicked();
                     if add || all {
-                        for (name, label, value) in addable.iter().filter(|(name, _, _)| all || *name == self.add_slider) {
+                        for (name, label, value) in addable.iter().filter(|(name, _, _)| all || *name == self.panel.add_slider) {
                             let (min, max) = range_for(*value);
                             p.sliders.push(crate::project::SliderState { name: name.clone(), label: label.clone(), value: *value, min, max, model_value: *value });
                         }
-                        if all { self.slider_filter.clear(); }
+                        if all { self.panel.slider_filter.clear(); }
                     }
                 }
                 // in this wrapped row, so a narrow pane leaves the filter above room to type in
                 if ui.add(Button::new("Copy Slider Values to Model").outline())
                     .on_hover_text("Write the values of the moved sliders into the model").clicked() {
-                    match slider_model_text(p, &self.editor.text) {
-                        Ok(Some(text)) => { self.editor.replace(text); reload = true; }
+                    match slider_model_text(p, &self.model.editor.text) {
+                        Ok(Some(text)) => { self.model.editor.replace(text); reload = true; }
                         Ok(None) => elegance::Toast::new("Sliders unchanged").show(ui.ctx()),
                         Err(e) => elegance::Toast::new("Sliders not copied").tone(elegance::BadgeTone::Danger).description(e).show(ui.ctx()),
                     }
@@ -765,7 +789,7 @@ impl State {
                 }
             });
         }
-        let f = self.slider_filter.to_lowercase();
+        let f = self.panel.slider_filter.to_lowercase();
         let mut remove = None;
         // right of each slider: three 64 px number boxes and two 30 px icon buttons
         let sp = ui.spacing().item_spacing.x;
@@ -797,12 +821,12 @@ impl State {
                     if r.changed() { rerun = true; }
                     if r.committed() && (s.value <= s.min || s.value >= s.max) && s.value != 0.0 { (s.min, s.max) = range_for(s.value); }
                     let (lo, hi) = (s.min, s.max);
-                    if num_field(ui, &mut self.fields, &format!("sv.{}", s.name), &format!("#{} value", s.label), 64.0, &mut s.value, false, |_| Ok(())) {
+                    if num_field(ui, &mut self.panel.fields, &format!("sv.{}", s.name), &format!("#{} value", s.label), 64.0, &mut s.value, false, |_| Ok(())) {
                         if s.value < s.min || s.value > s.max { (s.min, s.max) = range_for(s.value); }
                         rerun = true;
                     }
-                    num_field(ui, &mut self.fields, &format!("smin.{}", s.name), &format!("#{} minimum", s.label), 64.0, &mut s.min, false, |v| if v >= hi { Err(format!("Must be below max ({})", num(hi))) } else { Ok(()) });
-                    num_field(ui, &mut self.fields, &format!("smax.{}", s.name), &format!("#{} maximum", s.label), 64.0, &mut s.max, false, |v| if v <= lo { Err(format!("Must be above min ({})", num(lo))) } else { Ok(()) });
+                    num_field(ui, &mut self.panel.fields, &format!("smin.{}", s.name), &format!("#{} minimum", s.label), 64.0, &mut s.min, false, |v| if v >= hi { Err(format!("Must be below max ({})", num(hi))) } else { Ok(()) });
+                    num_field(ui, &mut self.panel.fields, &format!("smax.{}", s.name), &format!("#{} maximum", s.label), 64.0, &mut s.max, false, |v| if v <= lo { Err(format!("Must be above min ({})", num(lo))) } else { Ok(()) });
                     if ui.add(Button::icon(glyphs::REFRESH, format!("Reset {} to model value ({})", s.label, num(s.model_value))).outline()).clicked() { s.value = s.model_value; rerun = true; }
                     // any slider can go (#10); a removed parameter slider stays off until added back
                     if ui.add(Button::icon(glyphs::X, format!("Remove {} slider", s.label)).outline()).clicked() { remove = Some(i); }
@@ -817,12 +841,12 @@ impl State {
 
     /// The time axis carries the unit the model declares.
     fn x_label(&self, x: String) -> String {
-        match self.info.as_ref().and_then(|i| i.time_unit.as_deref()) { Some(u) if x == "time" => format!("time ({u})"), _ => x }
+        match self.model.info.as_ref().and_then(|i| i.time_unit.as_deref()) { Some(u) if x == "time" => format!("time ({u})"), _ => x }
     }
 
     /// The value axis: a concentration with the model's unit when every curve is a species, `name` otherwise.
     fn y_label(&self, name: &str) -> String {
-        let (Some(i), Some(t)) = (&self.info, self.outcome.as_ref().and_then(Outcome::table)) else { return name.into() };
+        let (Some(i), Some(t)) = (&self.model.info, self.results.outcome.as_ref().and_then(Outcome::table)) else { return name.into() };
         let Some(unit) = &i.concentration_unit else { return name.into() };
         let species = |c: &str| i.floating_species.iter().chain(&i.boundary_species).any(|s| s.0 == c) || i.rule_species.iter().any(|s| s == c);
         let all = t.columns.iter().skip(1).all(|c| species(c.rsplit_once(" [").map_or(c.as_str(), |(v, _)| v)));
@@ -831,14 +855,14 @@ impl State {
 
     /// (x name, series) of the current outcome, as the Plotting tab draws it.
     pub(crate) fn series(&self) -> (String, Vec<Series>) {
-        let Some(t) = self.outcome.as_ref().and_then(Outcome::table) else { return (String::new(), vec![]) };
+        let Some(t) = self.results.outcome.as_ref().and_then(Outcome::table) else { return (String::new(), vec![]) };
         let x_name = self.project.as_ref().map(|p| p.x_axis.clone()).unwrap_or_default();
-        let x = match &self.outcome { Some(Outcome::TimeCourse(_)) => t.columns.iter().position(|c| *c == x_name).unwrap_or(0), _ => 0 };
+        let x = match &self.results.outcome { Some(Outcome::TimeCourse(_)) => t.columns.iter().position(|c| *c == x_name).unwrap_or(0), _ => 0 };
         let xs: Vec<f64> = t.column(x).collect();
-        let per = match &self.outcome { Some(Outcome::Scan { per_value, .. }) => *per_value, _ => 0 };
+        let per = match &self.results.outcome { Some(Outcome::Scan { per_value, .. }) => *per_value, _ => 0 };
         // a scan keeps the variables selected when it ran: the Y Axis checkboxes hide the rest without a re-run (#44)
         // (empty: the text has an error now, so there are no defaults to go by)
-        let sel = match &self.outcome { Some(Outcome::Scan { .. }) if self.project.is_some() => Some(self.selection()).filter(|v| !v.is_empty()), _ => None };
+        let sel = match &self.results.outcome { Some(Outcome::Scan { .. }) if self.project.is_some() => Some(self.selection()).filter(|v| !v.is_empty()), _ => None };
         let shown = |c: &String| sel.as_ref().is_none_or(|v| v.contains(&c.rsplit_once(" [").map_or(c.clone(), |(v, _)| v.to_string())));
         // column 0 is time (or the scanned value): never a curve, also when another variable is the x axis (#34)
         let mut s: Vec<Series> = t.columns.iter().enumerate().filter(|(i, c)| *i != x && *i != 0 && shown(c)).map(|(i, c)| {
@@ -873,17 +897,17 @@ impl State {
 
     fn results_header(&mut self, ui: &mut egui::Ui) {
         // the text of the model the result in view came from
-        let (src, button) = match (&self.stochastic, &self.outcome) {
+        let (src, button) = match (&self.results.stochastic, &self.results.outcome) {
             (Some((_, _, model)), _) if self.task == Task::Stochastic => (model, "Run stochastic"),
-            (_, Some(o)) if self.task != Task::Stochastic => (&self.outcome_src, if matches!(o, Outcome::Scan { .. }) { "Run Scan" } else { "Simulate" }),
-            _ => (&self.editor.text, ""),
+            (_, Some(o)) if self.task != Task::Stochastic => (&self.results.outcome_src, if matches!(o, Outcome::Scan { .. }) { "Run Scan" } else { "Simulate" }),
+            _ => (&self.model.editor.text, ""),
         };
-        workspaces::stale_note(ui, self.run.is_none() && *src != self.editor.text, button);
-        if self.run.as_ref().is_some_and(|r| r.task == Task::Scan) && let Some((d, t)) = self.progress {
+        workspaces::stale_note(ui, self.runs.current.is_none() && *src != self.model.editor.text, button);
+        if self.runs.current.as_ref().is_some_and(|r| r.task == Task::Scan) && let Some((d, t)) = self.runs.progress {
             ui.add(ProgressBar::new(d as f32 / t as f32).text(format!("Scan {d} of {t}")));
         }
         // the plot shows the stochastic run on Stochastic, the ODE result otherwise: only the error of the run it shows
-        if let Some((task, e)) = &self.run_error && (*task == Task::Stochastic) == (self.task == Task::Stochastic) {
+        if let Some((task, e)) = &self.runs.error && (*task == Task::Stochastic) == (self.task == Task::Stochastic) {
             Callout::new(CalloutTone::Danger).title("Run failed").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {});
         }
     }
@@ -892,7 +916,7 @@ impl State {
         let Some(p) = &mut self.project else { return };
         let before = self.settings.plot_bg;
         let kind = if scan { GraphKind::Scan } else { GraphKind::Standard };
-        if let Err(e) = graph_options(ui, id, p, &mut self.fields, &mut self.settings, series, kind) {
+        if let Err(e) = graph_options(ui, id, p, &mut self.panel.fields, &mut self.settings, series, kind) {
             self.error("Data not loaded", e);
         }
         if self.settings.plot_bg != before {
@@ -906,7 +930,7 @@ impl State {
         if self.task == Task::Stochastic { return self.stochastic_plot(ui); }
         self.results_header(ui);
         let (x, series) = self.series();
-        let kind = self.outcome.as_ref().map(Outcome::kind).unwrap_or("");
+        let kind = self.results.outcome.as_ref().map(Outcome::kind).unwrap_or("");
         if !kind.is_empty() {
             ui.label(RichText::new(format!("{kind} (ODE)")).strong());
         }
@@ -924,7 +948,7 @@ impl State {
             let pal = Theme::current(ui.ctx()).palette;
             ui.add(egui::Label::new(RichText::new("Click a legend entry to hide it, or drag the legend to move it. Drag the plot to pan, scroll to zoom, double-click to fit.").small().color(pal.text_faint)).truncate());
         });
-        let scan = matches!(self.outcome, Some(Outcome::Scan { per_value: 1.., .. }));
+        let scan = matches!(self.results.outcome, Some(Outcome::Scan { per_value: 1.., .. }));
         self.plot_options(ui, "results_plot", &series, scan);
         let y = if kind.starts_with("Steady") { "steady-state value" } else { "value" };
         let top = ui.cursor().min;
@@ -935,7 +959,7 @@ impl State {
 
     /// The selected stochastic series and their graph options, shared by the Plotting and 3D tabs.
     pub(crate) fn stochastic_series(&self) -> (String, Vec<Series>, Vec<Series>) {
-        let (Some((tc, settings, _)), Some(p)) = (&self.stochastic, &self.project) else { return Default::default() };
+        let (Some((tc, settings, _)), Some(p)) = (&self.results.stochastic, &self.project) else { return Default::default() };
         let x = tc.column_names.iter().find(|c| **c == p.x_axis).map_or("time", String::as_str);
         let dark = workspaces::plot_dark(&self.runner.egui);
         let mut series = stochastic::series(tc, x, p.stochastic.display(settings.stochastic.as_ref().is_some_and(|run| !run.fixed_grid)), dark);
@@ -950,7 +974,7 @@ impl State {
     }
 
     fn stochastic_plot(&mut self, ui: &mut egui::Ui) {
-        let Some((tc, _, _)) = &self.stochastic else { return self.no_result(ui, "plot") };
+        let Some((tc, _, _)) = &self.results.stochastic else { return self.no_result(ui, "plot") };
         let repeats = tc.replicates.unwrap_or(1);
         let suffix = if tc.cancelled == Some(true) { " (stopped early)" } else { "" };
         ui.label(RichText::new(format!("Stochastic, {repeats} repeats, seed {}{suffix}", tc.seed.unwrap_or(0))).strong());
@@ -966,8 +990,8 @@ impl State {
     /// The 3D results tab: the plotted series drawn in depth.
     pub(crate) fn trajectory_variables(&self) -> Vec<String> {
         let mut opts = vec!["time".to_string()];
-        opts.extend(self.info.iter().flat_map(sim::default_variables));
-        if let Some(Outcome::TimeCourse(table)) = &self.outcome {
+        opts.extend(self.model.info.iter().flat_map(sim::default_variables));
+        if let Some(Outcome::TimeCourse(table)) = &self.results.outcome {
             for column in &table.columns {
                 if !opts.contains(column) { opts.push(column.clone()); }
             }
@@ -986,9 +1010,9 @@ impl State {
             return self.no_result(ui, "plot");
         }
         let z = if stochastic { "molecules" }
-            else if matches!(self.outcome, Some(Outcome::Scan { steady: true, .. })) { "steady-state value" } else { "value" };
+            else if matches!(self.results.outcome, Some(Outcome::Scan { steady: true, .. })) { "steady-state value" } else { "value" };
         // Offer default variables for a trajectory even if the current run omitted them.
-        let table = match &self.outcome { Some(Outcome::TimeCourse(t)) if !stochastic => Some(t), _ => None };
+        let table = match &self.results.outcome { Some(Outcome::TimeCourse(t)) if !stochastic => Some(t), _ => None };
         let opts = self.trajectory_variables();
         let traj = table.map(|t| (t, opts.as_slice()));
         let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Lines { x: &x, z, series: &series, traj }) else { return };
@@ -996,7 +1020,7 @@ impl State {
         if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
         // a newly chosen variable the run did not keep (unticked in Y Axis): run again with it (request() adds self.traj)
         if !stochastic && r.traj != self.traj {
-            let missing = r.traj.as_ref().is_some_and(|n| self.outcome.as_ref().and_then(Outcome::table).is_some_and(|t| n.iter().any(|v| !t.columns.contains(v))));
+            let missing = r.traj.as_ref().is_some_and(|n| self.results.outcome.as_ref().and_then(Outcome::table).is_some_and(|t| n.iter().any(|v| !t.columns.contains(v))));
             self.traj = r.traj;
             if missing { self.start(Task::TimeCourse); }
         }
@@ -1004,8 +1028,8 @@ impl State {
 
     /// The table used by Text View and CSV export.
     pub(crate) fn results_table(&self) -> Option<Cow<'_, sim::Table>> {
-        if self.task != Task::Stochastic { return self.outcome.as_ref().and_then(Outcome::table).map(Cow::Borrowed); }
-        let (tc, settings, _) = self.stochastic.as_ref()?;
+        if self.task != Task::Stochastic { return self.results.outcome.as_ref().and_then(Outcome::table).map(Cow::Borrowed); }
+        let (tc, settings, _) = self.results.stochastic.as_ref()?;
         let selection = self.selection();
         let x = &self.project.as_ref()?.x_axis;
         let indices: Vec<_> = tc.column_names.iter().enumerate()
@@ -1022,16 +1046,16 @@ impl State {
 
     pub(crate) fn text_tab(&mut self, ui: &mut egui::Ui) {
         self.results_header(ui);
-        let mut i = self.text_python as usize;
+        let mut i = self.panel.text_python as usize;
         ui.add(SegmentedControl::new(&mut i, ["Results", "Python"]).id_salt("text_view"));
-        self.text_python = i == 1;
-        if self.text_python { return self.python_view(ui); }
+        self.panel.text_python = i == 1;
+        if self.panel.text_python { return self.python_view(ui); }
         let Some(t) = self.results_table().map(Cow::into_owned) else {
             return self.no_result(ui, "results");
         };
         ui.horizontal_wrapped(|ui| {
             if ui.add(Button::icon_text(glyphs::DOWNLOAD, "Download CSV").outline()).clicked() { self.push(Action::ExportCsv); }
-            if self.task == Task::Stochastic && self.stochastic.as_ref().is_some_and(|(_, settings, _)| {
+            if self.task == Task::Stochastic && self.results.stochastic.as_ref().is_some_and(|(_, settings, _)| {
                 settings.stochastic.as_ref().is_some_and(|run| !run.fixed_grid)
             }) {
                 ui.label("First trajectory");
@@ -1041,35 +1065,35 @@ impl State {
             let before = self.settings.text_font;
             crate::app::font_spin(ui, &mut self.settings.text_font);
             if self.settings.text_font != before { let _ = self.store.save_settings(&self.settings); }
-            self.text_sel.retain(|&i| i < t.rows.len()); // a new run may have fewer rows
-            if ui.add(Button::new("Select all").outline()).clicked() { self.text_sel = (0..t.rows.len()).collect(); }
+            self.panel.text_sel.retain(|&i| i < t.rows.len()); // a new run may have fewer rows
+            if ui.add(Button::new("Select all").outline()).clicked() { self.panel.text_sel = (0..t.rows.len()).collect(); }
             let copy_key = ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
             let copy = CopyFeedback::new(ui, "text_rows");
             let clicked = ui.add(copy.button(ui, "Copy").outline()).on_hover_text("Copy the selected rows, or all, as tab-separated text (⌘C)").clicked();
             if clicked || copy_key {
-                let sel = &self.text_sel;
+                let sel = &self.panel.text_sel;
                 ui.ctx().copy_text(sim::tsv(&t.columns, t.rows.iter().enumerate().filter(|(i, _)| sel.is_empty() || sel.contains(i)).map(|(_, r)| r)));
                 if clicked { copy.copied(ui.ctx()); }
             }
         });
         // click selects, shift-click a range, ⌘-click toggles
-        if let Some(i) = table(ui, "text", &t, &[], egui::Vec2::INFINITY, self.settings.text_font, |i| self.text_sel.contains(&i)) {
+        if let Some(i) = table(ui, "text", &t, &[], egui::Vec2::INFINITY, self.settings.text_font, |i| self.panel.text_sel.contains(&i)) {
             let m = ui.input(|x| x.modifiers);
-            if m.shift { self.text_sel = (self.text_anchor.min(i)..=self.text_anchor.max(i)).collect(); }
-            else if m.command { if !self.text_sel.remove(&i) { self.text_sel.insert(i); } self.text_anchor = i; }
-            else { self.text_sel = [i].into(); self.text_anchor = i; }
+            if m.shift { self.panel.text_sel = (self.panel.text_anchor.min(i)..=self.panel.text_anchor.max(i)).collect(); }
+            else if m.command { if !self.panel.text_sel.remove(&i) { self.panel.text_sel.insert(i); } self.panel.text_anchor = i; }
+            else { self.panel.text_sel = [i].into(); self.panel.text_anchor = i; }
         }
     }
 
     /// Preview the script written by Export > Python script.
     fn python_view(&mut self, ui: &mut egui::Ui) {
-        if self.task == Task::Stochastic && self.stochastic.is_none() {
+        if self.task == Task::Stochastic && self.results.stochastic.is_none() {
             return Self::empty(ui, "Run a stochastic simulation to export its Python script.");
         }
         let (model, payload) = match self.export_model("python") { Ok(m) => m, Err(e) => return Self::empty(ui, &e) };
         let key = format!("{model}\n{payload}");
-        if self.python.as_ref().is_none_or(|p| p.0 != key) { self.python = Some((key, self.export_job("python"))); }
-        let text = match self.python.as_mut().unwrap().1.poll() {
+        if self.panel.python.as_ref().is_none_or(|p| p.0 != key) { self.panel.python = Some((key, self.export_job("python"))); }
+        let text = match self.panel.python.as_mut().unwrap().1.poll() {
             None => { ui.spinner(); return; }
             Some(Err(e)) => { Callout::new(CalloutTone::Danger).title("No script: the model has an error").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {}); return; }
             Some(Ok(b)) => String::from_utf8_lossy(b).into_owned(),
@@ -1089,10 +1113,10 @@ impl State {
     }
 
     pub(crate) fn steady_tab(&mut self, ui: &mut egui::Ui) {
-        if self.run.as_ref().is_some_and(|r| r.task == Task::Steady) { ui.spinner(); }
-        if let Some((Task::Steady, e)) = &self.run_error { Callout::new(CalloutTone::Danger).title("Run failed").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {}); }
-        let Some(ss) = self.steady.clone() else { return Self::empty(ui, if self.task == Task::Steady && self.ws_view.is_none() { "No steady state yet. Press Compute (⌘↵)." } else { "No steady state yet. Open Steady and press Compute." }) };
-        workspaces::stale_note(ui, self.run.is_none() && self.steady_src != self.editor.text, "Compute");
+        if self.runs.current.as_ref().is_some_and(|r| r.task == Task::Steady) { ui.spinner(); }
+        if let Some((Task::Steady, e)) = &self.runs.error { Callout::new(CalloutTone::Danger).title("Run failed").body(RichText::new(e).monospace().size(12.0)).multiline().tinted().show(ui, |_| {}); }
+        let Some(ss) = self.results.steady.clone() else { return Self::empty(ui, if self.task == Task::Steady && self.ws_view.is_none() { "No steady state yet. Press Compute (⌘↵)." } else { "No steady state yet. Open Steady and press Compute." }) };
+        workspaces::stale_note(ui, self.runs.current.is_none() && self.results.steady_src != self.model.editor.text, "Compute");
         if let Some(r) = crate::plot3d::tab(ui, crate::plot3d::Source::Steady(&ss)) {
             self.record_plot_rect(r.rect);
             if let Some(k) = r.export { self.push(plot_action(k, r.copy_feedback)); }
@@ -1100,15 +1124,15 @@ impl State {
         }
         let pal = Theme::current(ui.ctx()).palette;
         ui.horizontal(|ui| {
-            let mut d = self.decimals as u32;
+            let mut d = self.panel.decimals as u32;
             ui.add(Slider::new(&mut d, 0..=12).label("Decimal Places").desired_width(160.0));
-            self.decimals = d as usize;
+            self.panel.decimals = d as usize;
             let bad = !(ss.value.abs() < 1e-6);
             ui.label(RichText::new(format!("Residual: {:.3e}", ss.value)).monospace().color(if bad { pal.warning } else { pal.text_muted }))
                 .on_hover_text("Size of the remaining rates of change at the point found. Near 0: a true steady state. Large: do not trust these tables.");
         });
         for n in &ss.notes { ui.label(RichText::new(n).color(pal.warning)); }
-        let d = self.decimals;
+        let d = self.panel.decimals;
         // a concentration of 4e-7 or a slow eigenvalue must not read as 0; in the matrices such values are rounding noise
         let f = |title: &str, v: f64| {
             let small = matches!(title, "Concentrations" | "Eigenvalues") && v != 0.0 && v.abs() < 0.5 * 10f64.powi(-(d as i32));

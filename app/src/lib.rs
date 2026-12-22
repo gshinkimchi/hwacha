@@ -11,6 +11,7 @@ mod pdf;
 pub mod plot3d;
 pub mod project;
 pub mod registry;
+mod runs;
 pub mod sim;
 pub mod workspaces;
 
