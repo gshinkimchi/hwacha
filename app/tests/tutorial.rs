@@ -484,7 +484,7 @@ fn tutorial() {
     t.click_contains("Run Scan");
     t.settle(1.2);
     t.idle(1.4);
-    t.say("History keeps every run, ready to restore");
+    t.say("History keeps the last 25 runs, ready to restore");
     t.click("History");
     t.idle(2.0);
 
