@@ -523,7 +523,9 @@ fn reaction_span(text: &str, rid: &str) -> Result<(usize, usize, Option<usize>, 
         let Some(semi) = m[s..nl].find(';').map(|k| k + s) else { return Ok((s, nl, None, nl)) };
         return Ok((s, semi, Some(semi + 1), stmt_end(&m, semi + 1)));
     }
-    Err(format!("reaction {rid} not found in the Antimony text"))
+    // the engine names an unnamed reaction _J0, _J1, ..: there is no such text to edit
+    let hint = if rid.starts_with("_J") { ". An unnamed reaction cannot be edited: write a name in front of it, as in J1: S1 -> S2; k*S1" } else { "" };
+    Err(format!("reaction {rid} not found in the Antimony text{hint}"))
 }
 
 fn write_layout(t: &str, lay: &Map<String, Value>) -> String {

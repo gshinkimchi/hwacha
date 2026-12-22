@@ -67,7 +67,7 @@ pub struct InteractionMap {
 }
 
 /// ponytail: elementary cycles by plain DFS, exponential on dense graphs; Johnson's algorithm if a big model needs it
-const MAX_LOOPS: usize = 1000;
+pub const MAX_LOOPS: usize = 1000;
 
 fn sign(v: f64) -> i8 { if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 } }
 

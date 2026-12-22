@@ -820,6 +820,8 @@ fn data_files_from_spreadsheets() {
     let r = parse_data(&ctx, &json!({"text": "time;S1\n0;10,5 ± 0,3\n"})).unwrap();
     assert_eq!(hwacha_calibration::data::cell(r["cells"][0][1].as_str().unwrap()), Ok(Some((10.5, Some(0.3)))), "the error stays readable");
     assert_eq!(rows("sep=;\r\ntime;S1\r\n0;10,5\r\n1;7,25\r\n"), want, "Excel's sep line");
+    assert_eq!(rows("# made by numpy\n# time,S1\n0,10.5\n1,7.25\n"), want, "column names in a comment");
+    assert_eq!(rows("# time,S1\ntime,S1\n0,10.5\n1,7.25\n"), want, "a header of its own wins");
     assert_eq!(rows("time,\"S1\"\n0,10.5\n1,7.25\n"), want);
     assert_eq!(rows("time,\"S1; total\"\n0,1\n").0, json!(["time", "S1; total"]));
     assert_eq!(rows("S,time\n3,0\n4,1\n").2, "time", "S is a species when there is a time column");

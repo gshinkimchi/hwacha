@@ -212,7 +212,7 @@ impl MapPanel {
         let muted = Theme::current(ui.ctx()).palette.text_muted;
         ui.label(egui::RichText::new(format!("{} at the {}. Symbolic signs are not shown: the engine gives J numerically.", m.jacobian, m.point)).color(muted).small());
         ui.separator();
-        ui.strong(format!("Feedback loops ({})", m.loops.len()));
+        ui.strong(format!("Feedback loops ({}{})", if m.loops.len() >= hwacha_engine::MAX_LOOPS { "first " } else { "" }, m.loops.len()));
         ui.label(egui::RichText::new("Gain = product of the J entries. Loops of different lengths are not directly comparable. Click to highlight.").color(muted).small());
         egui::ScrollArea::vertical().id_salt("im_loops").show(ui, |ui| {
             for (k, l) in m.loops.iter().enumerate() {
