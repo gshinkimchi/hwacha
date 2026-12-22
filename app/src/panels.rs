@@ -836,6 +836,9 @@ impl State {
         if let Some(i) = remove { rerun |= p.remove_slider(i); }
         if reload { self.model_changed(0.0); }
         if hide { self.push(Action::ToggleSliders); }
+        // a drag is one change from press to release; any other edit is one of its own
+        let (pressed, held) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down() || i.pointer.primary_released()));
+        if pressed || rerun && !held { self.runs.slider_change += 1; }
         if rerun && self.task != Task::Stochastic { self.start_run(Task::TimeCourse, false, true); }
     }
 

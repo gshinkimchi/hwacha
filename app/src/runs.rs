@@ -15,6 +15,7 @@ pub(crate) struct Running {
     pub(crate) job: Job<RunOutput>,
     pub(crate) task: Task,
     pub(crate) slider_refresh: bool,
+    slider_change: u32,
     model: String,
     settings: project::RunSettings,
 }
@@ -24,6 +25,10 @@ pub(crate) struct Runs {
     pub(crate) current: Option<Running>,
     /// A queued time-course run, with flags for reset and slider refresh.
     pub(crate) rerun: Option<(bool, bool)>,
+    /// Counts slider changes; one drag is one change, however many runs it starts.
+    pub(crate) slider_change: u32,
+    /// The slider change that made the newest history entry: a later run of the same drag replaces that entry.
+    newest_change: Option<u32>,
     /// A run asked for while the model still loads.
     pub(crate) after_load: Option<(Task, bool, bool)>,
     pub(crate) ms: Option<f64>,
@@ -160,7 +165,7 @@ impl State {
             }
             Task::History => unreachable!(),
         };
-        self.runs.current = Some(Running { job, task, model, settings, slider_refresh });
+        self.runs.current = Some(Running { job, task, model, settings, slider_refresh, slider_change: self.runs.slider_change });
     }
 
     pub(crate) fn poll_run(&mut self) {
@@ -182,7 +187,7 @@ impl State {
         }
     }
 
-    pub(crate) fn finished(&mut self, output: RunOutput, Running { task, model, mut settings, .. }: Running) {
+    pub(crate) fn finished(&mut self, output: RunOutput, Running { task, model, mut settings, slider_refresh, slider_change, .. }: Running) {
         let (kind, result) = match output {
             RunOutput::Deterministic(o, continuation) => {
                 settings.continuation = continuation;
@@ -198,6 +203,9 @@ impl State {
             }
         };
         let p = self.project.as_mut().unwrap();
+        let change = slider_refresh.then_some(slider_change);
+        if change.is_some() && self.runs.newest_change == change && !p.history.is_empty() { p.history.remove(0); }
+        self.runs.newest_change = change;
         p.history.insert(0, project::HistoryEntry { kind, when: project::now(), model, result, settings: Some(settings) });
         p.history.truncate(25);
         self.saving.saved.clear();
@@ -220,6 +228,7 @@ impl State {
         self.model.due = None;
         self.runs.after_load = None;
         self.runs.rerun = None;
+        self.runs.newest_change = None;
         self.runs.progress = None;
         self.runs.error = None;
         // a change offered for, or a new name typed for, what was open must not land on what opens next

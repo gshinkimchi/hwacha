@@ -940,6 +940,7 @@ fn sliders(
         .collect();
     app.act(Action::SetTask(Task::TimeCourse), layout, ctx);
     layout.activate(&Tab::Plot);
+    app.runs.slider_change += 1;
     app.start_run(Task::TimeCourse, false, true);
     Ok(Later(Wait::Run(
         RunReply::Data(json!({"values": values, "plotted": true})),

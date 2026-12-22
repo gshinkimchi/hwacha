@@ -84,6 +84,7 @@ fn fake_anthropic() -> String {
             s.flush().unwrap();
             std::thread::sleep(Duration::from_millis(260));
         }
+        write!(s, "data: {{\"type\":\"message_stop\"}}\n\n").unwrap();
     });
     url
 }
@@ -356,6 +357,7 @@ impl Tut {
 #[test]
 #[ignore = "renders the tutorial video (minutes); run with --ignored"]
 fn tutorial() {
+    unsafe { std::env::set_var("HWACHA_EXE", env!("CARGO_BIN_EXE_hwacha")) }; // the assistant's tools: this test executable is no MCP server
     let mut t = Tut::new();
     // off camera: a fresh data folder opens a starter project; close it to begin on the start screen
     t.wait("start", 0.0, |h| h.query_by_label("View").is_some());

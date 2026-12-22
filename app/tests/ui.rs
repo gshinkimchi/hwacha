@@ -1115,3 +1115,39 @@ fn editor_scrolls_only_long_models() {
     settle(&mut h);
     assert!(top(&h) >= line1, "another model opens at line 1"); // below the Undo hint
 }
+
+/// One slider drag starts many runs but is one History entry: it must not push the earlier runs out.
+#[test]
+fn a_slider_drag_is_one_history_entry() {
+    let mut h = harness("drag-history", false);
+    settle(&mut h);
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.state_mut().set_editor_text("A -> B; k*A\nk = 0.5\nA = 10\nB = 0\n");
+    settle(&mut h);
+    h.get_by_label("Show sliders").click();
+    h.run_steps(4);
+    h.get_by_label("Add slider").click();
+    settle(&mut h);
+    let count = |h: &mut Harness<'_, HwachaApp>| h.state_mut().project_mut().unwrap().history.len();
+    let value = |h: &mut Harness<'_, HwachaApp>| h.state_mut().project_mut().unwrap().sliders[0].value;
+    let before = count(&mut h);
+    for drag in 1..=2 {
+        let r = h.get_all_by_role(egui::accesskit::Role::Slider).next().unwrap().rect();
+        let at = |x: f32| egui::pos2(r.left() + r.width() * x, r.center().y);
+        let button = |pressed, x| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.event(egui::Event::PointerMoved(at(0.3)));
+        h.event(button(true, 0.3));
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..8 {
+            h.event(egui::Event::PointerMoved(at(0.3 + 0.05 * (i + drag) as f32)));
+            settle(&mut h); // each step's run ends before the next
+            seen.insert(value(&mut h).to_bits());
+        }
+        h.event(button(false, 0.3 + 0.05 * (7 + drag) as f32));
+        settle(&mut h);
+        assert!(seen.len() > 4, "the slider moved");
+        assert_eq!(count(&mut h), before + drag, "one entry for each drag");
+        let last = value(&mut h);
+        assert_eq!(h.state_mut().project_mut().unwrap().history[0].settings.as_ref().unwrap().sliders[0].value, last, "the entry is the end of the drag");
+    }
+}
