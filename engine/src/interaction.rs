@@ -5,6 +5,7 @@
 use crate::session::{apply, rows};
 use crate::{load, Error, Named, Values};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where J is evaluated: `"steady_state"`, `"initial"` or `{"time": t}` (a time course from the initial state to t).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -76,13 +77,12 @@ fn signs(j: &[f64]) -> Vec<i8> {
     j.iter().map(|&v| if v.abs() > eps { sign(v) } else { 0 }).collect()
 }
 
-/// The map of `source` (a private model, so the GUI's session is untouched).
-pub fn interaction_map(source: &str, p: &InteractionRequest) -> Result<InteractionMap, Error> {
+/// The map of `source` (a private model, so the GUI's session is untouched). `stop` ends it with an error.
+pub fn interaction_map(source: &str, p: &InteractionRequest, stop: &AtomicBool) -> Result<InteractionMap, Error> {
     let mut rr = load(source)?;
     // moiety analysis on, so reduced_jacobian removes the dependent species (refused with events on species)
     let cma = rr.set_conservation_laws(true).is_ok();
-    apply(&mut rr, &p.variable_values, &None)?;
-    rr.reset()?; // init(...) values and moiety totals into the state
+    apply(&mut rr, &p.variable_values, &None, true)?; // init(...) values and moiety totals into the state
     let ids = rr.reduced_jacobian()?.rows;
     let n = ids.len();
     // (positive, negative) counts per entry along the orbit
@@ -95,13 +95,16 @@ pub fn interaction_map(source: &str, p: &InteractionRequest) -> Result<Interacti
         rr.set_selections(&sel)?;
         (rr.start, rr.end, rr.points) = (t0, t1, pts);
         for r in rows(rr.simulate()?) {
+            if stop.load(Ordering::Relaxed) { return Err(Error::runtime("Stopped.")); }
             for (s, v) in sel[1..].iter().zip(&r[1..]) { rr.set_value(s, *v)?; }
             count(&rr.reduced_jacobian()?.data, &mut seen);
         }
-        rr.reset()?;
+        // reset() alone keeps the parameters an event changed on the way
+        rr.reset_all()?;
+        apply(&mut rr, &p.variable_values, &None, true)?;
     }
     let point = match p.point {
-        Point::SteadyState => { rr.steady_state()?; "steady state".to_string() }
+        Point::SteadyState => { crate::session::find_steady_state(&mut rr)?; "steady state".to_string() }
         Point::Initial => "initial conditions".to_string(),
         Point::Time(t) => {
             if t > 0.0 {

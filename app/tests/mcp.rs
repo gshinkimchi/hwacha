@@ -486,9 +486,14 @@ fn assert_app_screenshot(tag: &str, renderer: Option<impl egui_kittest::TestRend
 fn app_bridge_forwards_progress_and_cancel() {
     let (mut m, root) = start("app-cancel");
     let server = hwacha::bridge::Server::start(&root.join("bridge")).unwrap();
+    let scan = json!({"parameter": "k1", "min": 0, "max": 1, "count": 3, "timeoutSec": 10});
+    let mut typo = scan.clone();
+    typo["stedy"] = json!(true);
+    let (err, msg) = m.tool(9, "app_sim_scan", typo);
+    assert!(err && msg.as_str().unwrap().contains("'stedy'") && server.try_next().is_none(), "{msg}");
     m.send(json!({"jsonrpc":"2.0", "id": 1, "method":"tools/call",
-        "params":{"name":"app_sim_scan", "arguments":{"timeoutSec":10}, "_meta":{"progressToken":"app-run"}}}));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        "params":{"name":"app_sim_scan", "arguments": scan, "_meta":{"progressToken":"app-run"}}}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30); // only reached on failure; 5 s was short on a busy machine
     let call = loop {
         if let Some(call) = server.try_next() { break call; }
         assert!(std::time::Instant::now() < deadline, "scan did not reach the bridge");
@@ -512,4 +517,86 @@ fn app_bridge_forwards_progress_and_cancel() {
     assert!(m.child.wait().unwrap().success());
     drop(server);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Every argument is checked against the tool's own schema: a wrong, missing or misspelled one is an error, never a default.
+#[test]
+fn bad_arguments_are_errors() {
+    let (mut m, root) = start("args");
+    m.ok(1, "load_model", json!({"antimony": ANT}));
+    for (i, (name, args, says)) in [
+        ("load_example", json!({"id": "X"}), "'name'"),
+        ("simulate", json!({"points": -5}), "points"), ("simulate", json!({"end": "20"}), "end"),
+        ("simulate", json!({"point": 5}), "'point'"), ("simulate", json!({"selections": "S1"}), "selections"),
+        ("simulate", json!({"values": [1]}), "values"), ("simulate", json!([1]), "arguments"),
+        ("parameter_scan", json!({"parameter": "k1", "start": 0, "stop": 1, "steps": 1}), "steps"),
+        ("parameter_scan", json!({"parameter": "k1", "values": [1], "mode": "steady"}), "mode"),
+        ("get_fit_results", json!({"fit_id": -1}), "fit_id"), ("export_sedml", json!({"selections": "S1"}), "selections"),
+        ("interaction_graph", json!({"orbit": {"points": 1}}), "points"), ("open_project", json!({"id": "../settings"}), "project id"),
+    ].into_iter().enumerate() {
+        let (err, msg) = m.tool(i as u64 + 2, name, args.clone());
+        assert!(err && msg.as_str().unwrap().contains(says), "{name} {args}: {msg}");
+    }
+    // 5.0 is an integer, null is "not given"
+    assert_eq!(m.ok(20, "simulate", json!({"points": 5.0, "end": null}))["rows"].as_array().unwrap().len(), 5);
+    let scan = m.ok(21, "parameter_scan", json!({"parameter": "k1", "values": [1], "selections": ["J1"]}));
+    assert!(scan["results"][0]["error"].as_str().unwrap().contains("J1"), "{scan}");
+    // the model's values, not where the last run ended
+    assert_eq!(m.ok(22, "inspect_model", json!({}))["floatingSpecies"]["S1"], 0.0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A bad line gets an answer (a client waits for one) and the server goes on; a reply from the client gets none.
+#[test]
+fn malformed_requests_are_answered() {
+    let (mut m, root) = start("rpc");
+    for (line, code) in [(&b"\xff\xfe{}"[..], -32700), (b"5", -32600), (b"[]", -32600), (br#"{"id": 7}"#, -32600)] {
+        m.stdin.write_all(line).unwrap();
+        m.stdin.write_all(b"\n").unwrap();
+        let reply: Value = serde_json::from_str(&m.lines.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+    }
+    m.send(json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+    assert_eq!(m.rpc(4, "ping", json!({}))["result"], json!({}));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A link under the root to a file that does not exist yet outside it must not be written through.
+#[cfg(unix)]
+#[test]
+fn dangling_link_stays_confined() {
+    let (mut m, root) = start("link");
+    let outside = root.with_extension("outside");
+    std::os::unix::fs::symlink(&outside, root.join("out.ant")).unwrap();
+    m.ok(1, "load_model", json!({"antimony": ANT}));
+    let (err, msg) = m.tool(2, "export_file", json!({"kind": "antimony", "path": "out.ant"}));
+    assert!(err && msg.as_str().unwrap().contains("outside the allowed root") && !outside.exists(), "{msg}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A model sees only the schema: it must name each operation and the fields that make it work.
+#[test]
+fn pathway_edit_schema_is_enough_to_use_it() {
+    let (mut m, _root) = start("edit-ops");
+    m.tool(1, "load_model", json!({"antimony": "J1: S1 -> S2; k1*S1\nS1 = 10; S2 = 0; k1 = 0.1\n"}));
+    let list = m.rpc(2, "tools/list", json!({}));
+    let tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "pathway_edit").unwrap().clone();
+    let item = &tool["inputSchema"]["properties"]["ops"]["items"]["properties"];
+    let ops = [json!({"op": "addSpecies", "id": "S3", "initial": 1, "boundary": false}),
+        json!({"op": "addReaction", "id": "J2", "reactants": "2 S2", "products": ["S3"], "reversible": false, "rate": "k1*S2"}),
+        json!({"op": "setRateLaw", "id": "J2", "rate": "k1*S2^2"}), json!({"op": "setValue", "id": "k1", "value": 0.3}),
+        json!({"op": "annotate", "id": "S1", "uri": "http://identifiers.org/chebi/CHEBI:17234", "qualifier": "is"}),
+        json!({"op": "unannotate", "id": "S1", "uri": "http://identifiers.org/chebi/CHEBI:17234"}),
+        json!({"op": "setLayout", "positions": {"S1": {"x": 0, "y": 0}}}), json!({"op": "renameSpecies", "id": "S1", "newId": "G"}),
+        json!({"op": "removeReaction", "id": "J2"}), json!({"op": "removeSpecies", "id": "S3", "cascade": true})];
+    let mut named: Vec<_> = item["op"]["enum"].as_array().unwrap().clone();
+    for op in &ops {
+        named.retain(|n| *n != op["op"]);
+        for k in op.as_object().unwrap().keys() { assert!(item[k].is_object(), "{k} is not in the schema"); }
+    }
+    assert!(named.is_empty(), "not tried: {named:?}");
+    let (err, r) = m.tool(3, "pathway_edit", json!({"ops": ops}));
+    assert!(!err && r["antimony"].as_str().unwrap().contains("k1 = 0.3"), "{r}");
+    let (err, r) = m.tool(4, "pathway_edit", json!({"ops": [{"op": "addReaction", "reactants": "S2", "products": "", "rate": "k1*S2"}]}));
+    assert!(!err && r["antimony"].as_str().unwrap().contains("J2: S2 -> "), "no name given: {r}");
 }

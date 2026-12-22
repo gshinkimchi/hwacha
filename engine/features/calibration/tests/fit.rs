@@ -1,6 +1,6 @@
 //! Port of tests/test_calibration.py (minus calib.script and the Python batch-engine parity), plus a
 //! recovery test for every method: each must recover known parameters from noise-free synthetic data.
-use hwacha_calibration::{handlers, run_fit, sigmas, substitute_antimony, validate_problem, COND_MAX, FINE_POINTS};
+use hwacha_calibration::{handlers, run_fit, sigmas, validate_problem, COND_MAX, FINE_POINTS};
 use hwacha_engine::{load, serde_json::{json, Value}, Ctx, Session};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
@@ -175,13 +175,6 @@ fn cancel_returns_partial_best() {
     let r = fit_ctx(&p, &ctx);
     assert!(r["status"] == "cancelled" && r["cancelled"] == true && r["starts"].as_array().unwrap().len() < 50, "{}", r["status"]);
     assert!(*events.lock().unwrap() > 0 && !r["parameters"].as_array().unwrap().is_empty());
-}
-
-#[test]
-fn antimony_substitution() {
-    let s = substitute_antimony("model m()\n  x := k3*2; // k3 = 9\n  k3 = 1;\nend", &[("k3".into(), 2.5), ("k9".into(), 1.0)]);
-    assert!(s.contains("k3 = 2.5;") && s.contains("// k3 = 9") && s.contains("x := k3*2") && s.contains("k9 = 1;") && s.trim_end().ends_with("end"), "{s}");
-    assert_eq!(substitute_antimony("a = 1; b == 2\n/* a = 3\n a = 4 */ a = 5", &[("a".into(), 7.0)]), "a = 7; b == 2\n/* a = 3\n a = 4 */ a = 7");
 }
 
 #[test]
@@ -812,4 +805,56 @@ fn condition_parameter_is_estimated() {
     unused["experiments"][1]["conditions"]["init([S1])"] = json!(6.0);
     let (errors, _) = validate_problem(&unused, &mut rr);
     assert!(errors.contains(&"parameter 'b_S1' is not in the model".to_string()), "{errors:?}");
+}
+
+/// A species named S before the time column is not the time (s, h are also unit names).
+#[test]
+fn time_column_wins_over_a_species_named_s() {
+    let f = handlers().into_iter().find(|h| h.0 == "calib.parseData").unwrap().1;
+    let col = |text: &str| f(&Ctx::for_source(ANT).unwrap(), &json!({"text": text})).unwrap()["timeColumn"].clone();
+    assert_eq!(col("S,H,time\n10,1,0\n7,1,1\n5,1,2"), "time");
+    assert_eq!(col("s,S1\n0,10\n1,7\n2,5"), "s", "alone, s is seconds");
+}
+
+/// In PEtab a species with only substance units is its amount: in a compartment of volume 2 its observable is not the
+/// concentration. The amounts, so the data and k1 = 0.5, are those of the fixture's volume 1.
+#[test]
+fn petab_substance_units_are_amounts() {
+    let dir = std::env::temp_dir().join(format!("hwacha-petab-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/petab/");
+    for f in ["conditions.tsv", "measurements.tsv", "observables.tsv", "parameters.tsv", "problem.yaml", "model.xml"] {
+        let t = std::fs::read_to_string(format!("{from}{f}")).unwrap();
+        let t = match f {
+            "conditions.tsv" => "conditionId\tconditionName\nc1\tdefault\n".into(),
+            "measurements.tsv" => t.lines().filter(|l| !l.contains("\tc2\t")).map(|l| format!("{l}\n")).collect(),
+            "model.xml" => t.replace("size=\"1\"", "size=\"2\"").replace("initialConcentration", "initialAmount")
+                .replace("hasOnlySubstanceUnits=\"false\"", "hasOnlySubstanceUnits=\"true\""),
+            _ => t,
+        };
+        std::fs::write(dir.join(f), t).unwrap();
+    }
+    let f = handlers().into_iter().find(|h| h.0 == "calib.importPetab").unwrap().1;
+    let r = f(&Ctx::for_source(ANT).unwrap(), &json!({"path": dir.join("problem.yaml")})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let q = fit_ctx(&r["problem"], &Ctx::for_source(r["antimony"].as_str().unwrap()).unwrap());
+    assert!(close(&q, &[("k1", 0.5), ("k2", 0.2)], 5e-2), "{:?} rmse {}", est(&q), q["rmse"]);
+}
+
+/// The fitted model text has to give the fit again: a parameter fixed at another value than the model's goes into it too.
+#[test]
+fn fitted_text_keeps_the_fixed_values() {
+    let ctx = hwacha_engine::Ctx::for_source("J1: S1 -> S2; k1*S1\nJ2: S2 -> ; k2*S2\nS1 = 10; S2 = 0\nk1 = 0.5; k2 = 0.1; k3 = 7\n").unwrap();
+    let time: Vec<f64> = (0..11).map(f64::from).collect();
+    let s2: Vec<f64> = time.iter().map(|t| 10.0 * 0.8 / (0.25 - 0.8) * ((-0.8 * t).exp() - (-0.25 * t).exp())).collect();
+    let problem = json!({"experiments": [{"id": "e", "time": time, "observables": {"y": {"expr": "[S2]", "values": s2}}}],
+        // k1 has no "fit": the default is fitted, and its start value must not replace the estimate
+        "parameters": [{"id": "k1", "value": 0.6, "lower": 0.01, "upper": 10.0, "scale": "log10"},
+                       {"id": "k2", "value": 0.25, "fit": false}, {"id": "k3", "value": 7.0, "fit": false}]});
+    let fit = handlers().into_iter().find(|(n, _)| *n == "calib.fit").unwrap().1;
+    let r = fit(&ctx, &json!({"problem": problem})).unwrap();
+    let k1 = r["parameters"][0]["estimate"].as_f64().unwrap();
+    assert!((k1 - 0.8).abs() < 1e-3, "{k1}");
+    let text = r["antimony"].as_str().unwrap();
+    assert!(text.contains("k2 = 0.25") && text.contains("k3 = 7\n") && !text.contains("k1 = 0.6"), "{text}");
 }

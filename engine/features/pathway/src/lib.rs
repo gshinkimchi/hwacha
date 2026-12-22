@@ -376,6 +376,13 @@ fn stmt_end(m: &str, i: usize) -> usize {
     j
 }
 
+/// `stmt_end`, over the lines a CV term continues on: `S1 identity "a",\n  "b"`.
+fn cv_end(t: &str, s: usize) -> usize {
+    let mut e = stmt_end(&mask(t), s);
+    while t[e..].starts_with('\n') && t[..e].trim_end().ends_with(',') { e = stmt_end(&mask(t), e + 1) }
+    e
+}
+
 /// Delete text[s..e] plus a following ';', and the whole line if nothing else is left on it.
 fn delete(text: &str, s: usize, mut e: usize) -> String {
     let m = mask(text);
@@ -402,10 +409,14 @@ fn statements(text: &str, head: &str, no_eq_after: bool) -> Vec<(usize, usize, S
     }).collect()
 }
 
-/// Positions of `id` as a whole word not preceded by one of `before` (Python's lookbehind).
+/// Positions of `id` as a whole word not preceded by one of `before` (Python's lookbehind). A number may stand
+/// against it: `2X` is 2 X.
 fn word_hits(m: &str, pat: &str, before: &str) -> Vec<usize> {
-    Regex::new(&format!(r"{pat}\b")).unwrap().find_iter(m).map(|x| x.start())
-        .filter(|&s| !m[..s].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || before.contains(c))).collect()
+    let num = Regex::new(r"^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?").unwrap();
+    Regex::new(&format!(r"{pat}\b")).unwrap().find_iter(m).map(|x| x.start()).filter(|&s| {
+        let run = m[..s].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || before.contains(c)).len();
+        run == s || num.find(&m[run..]).is_some_and(|n| run + n.end() == s)
+    }).collect()
 }
 
 /// Add a line at the end of the main model block (before its `end`), else at the end of the code.
@@ -532,15 +543,14 @@ fn remove_species(t: &str, op: &Value, st: &Structure) -> Result<String, String>
     Ok(t)
 }
 
-/// Remove assignments, declarations and CV terms of `sid`.
+/// Remove assignments, declarations, the name (`S1 is "..."`) and CV terms of `sid`.
 fn strip_id(t: &str, sid: &str) -> String {
     let mut t = t.to_string();
     let w = regex::escape(sid);
-    let head = format!(r"\$?{w}[ \t]*(?:=|(?:{})\b)", all_keywords().join("|"));
+    let head = format!(r#"\$?{w}[ \t]*(?:=|\b[A-Za-z_]+[ \t]*")"#); // any qualifier: `is "..."`, `identity "..."`
     // `S1 = 5`, `S1 identity "..."` (not `S1 == ...`)
     while let Some((s, _, _)) = statements(&t, &head, false).into_iter().find(|(_, e, h)| !(h.ends_with('=') && mask(&t).as_bytes().get(*e) == Some(&b'='))) {
-        let e = stmt_end(&mask(&t), s);
-        t = delete(&t, s, e);
+        t = delete(&t, s, cv_end(&t, s));
     }
     let item = Regex::new(&format!(r"^\s*\$?{w}\b")).unwrap();
     'outer: loop {
@@ -577,11 +587,14 @@ fn rename_species(t: &str, op: &Value, st: &Structure) -> Result<String, String>
 }
 
 fn add_reaction(t: &str, op: &Value, st: &Structure) -> Result<String, String> {
-    let rid = need_id(field(op, "id")?)?;
+    // no name given: the next free J number
+    let free = || (1..).map(|n| format!("J{n}")).find(|n| !st.taken(n)).unwrap();
+    let rid = &match op.get("id") { None => free(), Some(id) => need_id(id)?.to_string() };
     if st.taken(rid) { return Err(format!("{rid} already exists")) }
     let arrow = if op.get("reversible") == Some(&Value::Bool(false)) || truthy(op.get("irreversible")) { "=>" } else { "->" };
     let rate = opt_str(op, "rate")?.trim();
     if rate.is_empty() { return Err(format!("reaction {rid} needs a rate law")) }
+    if rate.contains([';', '\n']) { return Err("rate law must be one non-empty expression".into()) }
     Ok(insert(t, &format!("{rid}: {} {arrow} {}; {rate};", side(op.get("reactants"))?, side(op.get("products"))?)))
 }
 
@@ -609,9 +622,43 @@ fn set_value(t: &str, op: &Value, _: &Structure) -> Result<String, String> {
     let val = fmt(op_num(op.get("value"), "value")?)?;
     let hits = statements(t, &(regex::escape(vid) + r"[ \t]*(?::=|=)"), true);
     if hits.iter().any(|h| h.2.contains(":=")) { return Err(format!("{vid} is set by an assignment rule (:=); edit the rule instead")) }
-    let Some(vs) = hits.last().map(|h| h.1) else { return Ok(insert(t, &format!("{vid} = {val};"))) }; // the last assignment wins
-    let e = stmt_end(&mask(t), vs);
+    let m = mask(t);
+    let at = hits.last().map(|h| (h.1, stmt_end(&m, h.1))).max(declared(&m, vid));
+    let Some((vs, e)) = at else { return Ok(insert(t, &format!("{vid} = {val};"))) }; // the last assignment wins
     Ok(format!("{} {val}{}", &t[..vs], &t[e..]))
+}
+
+/// Where the last declaration that gives `id` a value has it: `const k1 = 0.1, k2 = 0.2` (masked text; commas in a call
+/// do not separate).
+fn declared(m: &str, id: &str) -> Option<(usize, usize)> {
+    let head = Regex::new(r"(?m)(?:^|;)[ \t]*(?:(?:const|ext|var|species|compartment|formula|substanceOnly)[ \t]+)+").unwrap();
+    let item = Regex::new(&format!(r"^\s*\$?{}(?:\s+in\s+\w+)?\s*=", regex::escape(id))).unwrap();
+    let mut found = None;
+    for h in head.find_iter(m) {
+        let (end, mut s, mut depth) = (stmt_end(m, h.end()), h.end(), 0);
+        for (i, c) in m[s..end].char_indices().map(|(i, c)| (h.end() + i, c)).chain([(end, ',')]) {
+            depth += (c == '(') as i32 - (c == ')') as i32;
+            if c != ',' || (depth != 0 && i != end) { continue }
+            if let Some(x) = item.find(&m[s..i]) { found = Some((s + x.end(), i)) }
+            s = i + 1;
+        }
+    }
+    found
+}
+
+/// Set values in the model text, the one way Hwacha writes them (sliders, fits, MCP): each id's last assignment is
+/// replaced and comments stay, an id without one gets one, and an id set by a rule is refused. `init([S])` and `[S]`
+/// are S: its assignment is the initial value. -> (text, ids that had no assignment)
+pub fn set_values(src: &str, values: &[(String, f64)]) -> Result<(String, Vec<String>), Error> {
+    let (mut text, mut added) = (src.to_string(), vec![]);
+    for (id, v) in values {
+        let bare = id.strip_prefix("init(").and_then(|s| s.strip_suffix(')')).unwrap_or(id);
+        let bare = bare.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(bare);
+        let new = set_value(&text, &json!({"id": bare, "value": v}), &Structure::default()).map_err(|e| Error::value(format!("{id}: {e}")))?;
+        if new.lines().count() > text.lines().count() { added.push(id.clone()); }
+        text = new;
+    }
+    Ok((text, added))
 }
 
 fn annotate(t: &str, op: &Value, st: &Structure) -> Result<String, String> {
@@ -640,9 +687,7 @@ fn unannotate(t: &str, op: &Value, _: &Structure) -> Result<String, String> {
     };
     let quoted = Regex::new(r#""([^"]*)""#).unwrap();
     for (s, _, _) in statements(t, &format!(r"{}[ \t]+(?:{})\b", regex::escape(eid), kws.join("|")), false) {
-        let mut e = stmt_end(&mask(t), s);
-        // CV terms may continue over lines: `S1 identity "a",\n  "b"`
-        while t[e..].starts_with('\n') && t[..e].trim_end().ends_with(',') { e = stmt_end(&mask(t), e + 1) }
+        let e = cv_end(t, s);
         let seg = &t[s..e];
         let uris: Vec<&str> = quoted.captures_iter(seg).map(|c| c.get(1).unwrap().as_str()).collect();
         if !uris.contains(&uri) { continue }
@@ -680,15 +725,20 @@ fn op_fn(name: &str) -> Option<Op> {
 
 /// Apply `ops` (the pathway.edit list) to Antimony text; errors name the op index.
 pub fn apply_ops(text: &str, ops: &[Value]) -> Result<String, Error> {
-    let mut text = text.to_string();
+    let (mut text, mut were) = (text.to_string(), Vec::<String>::new());
     for (i, op) in ops.iter().enumerate() {
         let name = op.get("op").and_then(|o| o.as_str()).unwrap_or("");
         let Some(f) = op_fn(name) else {
             return Err(Error::value(format!("op {i}: unknown op {}", repr(op.get("op").unwrap_or(&Value::Null)))));
         };
-        let st = if name == "setLayout" { Structure::default() } else { structure(&text)? };
+        let mut st = if name == "setLayout" { Structure::default() } else { structure(&text)? };
+        st.parameters.retain(|p| !were.contains(p)); // the name left of a removed reaction: its id is free
         text = f(&text, op, &st).map_err(|e| Error::value(format!("op {i} ({name}): {e}")))?;
+        if name.starts_with("remove") { were.extend(st.reactions.into_iter().map(|r| r.id)) }
     }
+    // The name and annotations of a reaction that is gone declare it again, with no value. Done last: a changed
+    // reaction is removed and added with the same id, and keeps them.
+    for r in were { if reaction_span(&text, &r).is_err() { text = strip_id(&text, &r) } }
     Ok(text)
 }
 

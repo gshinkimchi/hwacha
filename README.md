@@ -37,10 +37,10 @@ Hwacha uses the layout of [Iridium](https://github.com/sys-bio/IridiumSimulator)
 - **Time course.** This is a deterministic simulation. **Reset** runs the simulation one time from the initial conditions. The **Stochastic** tab runs the Gillespie method with a seed. It does one run, or an ensemble with its mean and sd.
 - **Steady state.** Hwacha calculates concentrations, eigenvalues, the Jacobian and elasticities. It also calculates flux control coefficients and concentration control coefficients.
 - **Parameter scan.** Change one value through a linear range, a log range or a list. The results are time courses or steady states.
-- **Plots.** Hwacha has 2D plots, a table view and a 3D view. The sliders change parameters and initial values, and then the simulation runs again. **History** restores earlier runs.
+- **Plots.** Hwacha has 2D plots, a table view and a 3D view. The sliders change parameters and initial values, and then the simulation runs again. The SBML, SED-ML, COMBINE archive and Python exports use the slider values. The Antimony export is the model text and does not include them. **History** restores earlier runs.
 - **Calibrate.** Fit parameters to CSV, TSV or JSON data, or to a PEtab problem. The local, multistart and global methods run on the fitting core of the engine. Refer to [docs/CALIBRATION.md](docs/CALIBRATION.md).
 - **Validate.** There are three checks: ModelMRI (residual patterns), rate law checks and structural checks.
-- **Bifurcation.** [bifurcata-rs](https://github.com/sys-bio/bifurcata-rs) does equilibrium continuation. It finds folds, branch points and Hopf points.
+- **Bifurcation.** [bifurcata-rs](https://github.com/sys-bio/bifurcata-rs) does equilibrium continuation. Hwacha uses the copy that ships with the engine. It finds folds, branch points and Hopf points.
 - **Pathway.** [PathwayDesigner](https://github.com/sys-bio/PathwayDesigner-rs) runs in its own tab. Diagram edits go to the model only after you click **Apply to model**. Hwacha shows the edits as a diff for your review.
 - **Export.** Hwacha exports these items:
   - The model as Antimony or SBML. The SBML file includes the diagram as SBML Layout and Render.
@@ -51,6 +51,7 @@ Hwacha uses the layout of [Iridium](https://github.com/sys-bio/IridiumSimulator)
   - From Calibrate: the result as JSON, the trajectories as CSV, and a reproduction script.
 - **Assistant.** The assistant is a chat bar at the bottom of the window. There is no Assistant tab.
   - **AI source.** Click the **+** button to select Claude Code, Codex, an API key or a local model server. The API key can be for Anthropic or for an OpenAI-compatible service.
+  - **Tools.** Each AI source can use the Hwacha tools: it can simulate, fit, validate and make figures. A local model must support tool calls. If it does not, the reply tells you that the tools are off.
   - **Chats.** Replies show as Markdown. Hwacha saves each chat as one file in `<data dir>/chats/`. When you open an old chat again, the AI gets the full saved history. To delete a chat, click the trash icon two times.
   - **View.** Click the chevron to hide the conversation and keep the plot in view.
   - **Skills.** The assistant has three skills: `tellurium`, `pathway-modeling` and `mca`. Layla is an optional skill router that runs on your computer. The Layla weights (approximately 840 MB) download only when you click **Download Layla**.
@@ -122,7 +123,7 @@ A changes into B at the rate `k1*A`. B changes into C at the rate `k2*B`. The in
 2. Select **View > Sliders**.
 3. Drag `k1` or `k2`.
 4. To write the slider values into the model text, click **Copy Slider Values to Model**.
-5. Select **Steady State** on the left.
+5. Select **Steady** on the toolbar.
 6. Click **Compute**.
 7. Select a different model from **File > Examples**, or open one with **File > Open from BioModels**.
 
@@ -132,7 +133,7 @@ The project does not include the Pathway, Calibrate, Validate and Bifurcation ta
 
 ## Build from source
 
-You must have git and Rust 1.99 or newer ([rustup](https://rustup.rs)). Cargo uses git to get the engine, bifurcata-rs and PathwayDesigner.
+You must have git and Rust 1.99 or newer ([rustup](https://rustup.rs)). Cargo uses git to get the engine and PathwayDesigner.
 
 ```sh
 git clone https://github.com/gshinkimchi/hwacha.git

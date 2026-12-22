@@ -262,7 +262,10 @@ pub fn parse_data(_: &Ctx, payload: &Value) -> Result<Value, Error> {
 
     // time column
     let mut time_col = None;
-    for ci in info.iter_mut() {
+    // `s` and `h` are units but also species names: the time only when no other column is
+    let unit_name = |ci: &Map<String, Value>| matches!(s(ci, "base").trim().to_lowercase().as_str(), "s" | "h");
+    let (named, units): (Vec<_>, Vec<_>) = info.iter_mut().partition(|ci| !unit_name(ci));
+    for ci in named.into_iter().chain(units) {
         let key = s(ci, "base").trim().to_lowercase();
         if time_name(&key).is_some() || key.starts_with("time") {
             time_col = Some(s(ci, "name"));

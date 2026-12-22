@@ -53,6 +53,36 @@ fn serve(status: &'static str, chunks: Vec<(&'static str, u64)>) -> (String, Rec
 fn user(text: &str) -> Value { json!([{"role": "user", "content": text}]) }
 
 #[test]
+fn local_server_with_a_key() {
+    let list = || vec![("{\"data\": [{\"id\": \"m\"}]}", 0)];
+    // an open server never sees the key
+    let (url, rx) = serve("200 OK", list());
+    assert_eq!(probe("L", &url, Some("secret")).unwrap(), json!({"label": "L", "endpoint": url, "models": ["m"], "needsKey": false}));
+    assert!(!rx.recv().unwrap().contains("secret"));
+    // one that refuses gets it on the second request; without a key it is listed as locked
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    thread::spawn(move || for s in l.incoming() {
+        let (mut s, mut b) = (s.unwrap(), [0u8; 4096]);
+        let n = s.read(&mut b).unwrap();
+        let ok = String::from_utf8_lossy(&b[..n]).contains("Bearer secret");
+        let (status, body) = if ok { ("200 OK", "{\"data\": [{\"id\": \"m\"}]}") } else { ("401 Unauthorized", "no") };
+        write!(s, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let locked = json!({"label": "L", "endpoint": url, "models": [], "needsKey": true});
+    assert_eq!(probe("L", &url, None).unwrap(), locked);
+    assert_eq!(probe("L", &url, Some("wrong")).unwrap(), locked);
+    assert_eq!(probe("L", &url, Some("secret")).unwrap()["models"], json!(["m"]));
+}
+
+#[test]
+fn local_chat_goes_to_the_server_that_has_the_model() {
+    let s = [json!({"endpoint": "a", "models": []}), json!({"endpoint": "b", "models": ["x"]}), json!({"endpoint": "c", "models": ["y"]})];
+    let to = |base, model| pick_server(&s, base, model).map(|s| s["endpoint"].as_str().unwrap());
+    assert_eq!((to(None, None), to(None, Some("y")), to(Some("c"), None), to(None, Some("z"))), (Some("b"), Some("c"), Some("c"), None));
+}
+
+#[test]
 fn prompt_assembly() {
     let (c, _, _) = ctx();
     let sys = assistant_system(false);
@@ -63,7 +93,7 @@ fn prompt_assembly() {
                    "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"},
                                 {"role": "system", "content": "dropped"}, {"role": "user", "content": "raise k1"}],
                    "_instruction": "\n\nINSTR"});
-    let s = system_with_context(&c, &p);
+    let s = system_with_context(&c, &p, false);
     assert!(s.contains(&format!("Current model (Antimony):\n```antimony\n{ANT}\n```")));
     assert!(s.contains("## Editor selection\n\n```antimony\n\nk1 = 0.1") && s.contains("## Calibration\n\n```json") && s.contains("\"cost\": 1.5"));
     assert!(!s.contains("## Validation"), "empty context is skipped");
@@ -94,7 +124,12 @@ fn detection_order() {
     let key = provider_list(None, None, true, vec![]);
     assert_eq!(key["default"], "anthropic-key");
     assert_eq!(key["providers"][3]["available"], true);
-    assert_eq!(provider_list(None, None, false, vec![json!({"label": "Ollama", "endpoint": "e", "models": []})])["default"], "local");
+    assert_eq!(provider_list(None, None, false, vec![json!({"label": "Ollama", "endpoint": "e", "models": ["m"]})])["default"], "local");
+    // a server with no model, or one that still wants its key, cannot answer
+    let empty = provider_list(None, None, false, vec![json!({"label": "Ollama", "endpoint": "e", "models": []}),
+        json!({"label": "Atomic Chat", "endpoint": "a", "models": [], "needsKey": true})]);
+    let local = &empty["providers"][4];
+    assert!(local["available"] == false && local["detail"].as_str().unwrap().contains("Atomic Chat at a (needs its API key)"), "{local}");
     let none = provider_list(None, None, false, vec![]);
     assert!(none["default"].is_null() && none["providers"][0]["path"].is_null());
     assert!(find_cli("definitely-not-a-cli-xyz").is_none());
@@ -116,11 +151,55 @@ fn sse_split_chunks_and_errors() {
     let s = ": ping\n\nevent: x\ndata: {\"a\":\"é1\"}\r\n\ndata: not json\ndata:{\"a\":2}\n\ndata: [DONE]\ndata: {\"a\":3}\n";
     let evs: Vec<Value> = sse_events(BufReader::with_capacity(4, Trickle(s.as_bytes().to_vec(), 0))).map(Result::unwrap).collect();
     assert_eq!(evs, [json!({"a": "é1"}), json!({"a": 2})]);
-    assert_eq!(anthropic_text(&json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}})), Ok(Some("hi".into())));
-    assert_eq!(anthropic_text(&json!({"type": "message_start"})), Ok(None));
-    assert_eq!(anthropic_text(&json!({"type": "error", "error": {"message": "Overloaded"}})), Err("Overloaded".into()));
-    assert_eq!(openai_text(&json!({"choices": [{"delta": {"content": "x"}}]})), Ok(Some("x".into())));
-    assert_eq!(openai_text(&json!({"error": {"message": "quota"}})), Err("quota".into()));
+    let mut r = Reply::default();
+    assert_eq!(r.anthropic(&json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}})), Ok(Some("hi".into())));
+    assert_eq!(r.anthropic(&json!({"type": "message_start"})), Ok(None));
+    assert_eq!(r.anthropic(&json!({"type": "error", "error": {"message": "Overloaded"}})), Err("Overloaded".into()));
+    assert_eq!(r.openai(&json!({"choices": [{"delta": {"content": "x"}}]})), Ok(Some("x".into())));
+    assert_eq!(r.openai(&json!({"error": {"message": "quota"}})), Err("quota".into()));
+}
+
+/// Tool calls as real services stream them. Whole turns against the real tools: app/tests/ai_tools.rs.
+#[test]
+fn tool_calls_from_streams() {
+    let openai = |chunks: &[Value], stop: &str| {
+        let mut r = Reply::default();
+        for c in chunks { r.openai(&json!({"choices": [{"delta": {"tool_calls": c}}]})).unwrap(); }
+        r.openai(&json!({"choices": [{"delta": {}, "finish_reason": stop}]})).unwrap();
+        r.finish()
+    };
+    // OpenAI: arguments in pieces, two calls interleaved by index; extra fields go back with the call
+    let (m, c) = openai(&[json!([{"index": 0, "id": "a", "function": {"name": "simulate", "arguments": ""}, "extra_content": {"sig": 1}}]),
+        json!([{"index": 1, "id": "b", "function": {"name": "mca", "arguments": ""}}]), json!([{"index": 0, "function": {"arguments": "{\"end\""}}]),
+        json!([{"index": 0, "function": {"arguments": ": 5}"}}])], "tool_calls").ok().unwrap();
+    assert_eq!((c[0].name.as_str(), c[0].args.clone(), c[1].id.as_str(), c[1].args.clone()), ("simulate", Ok(json!({"end": 5})), "b", Ok(json!({}))));
+    assert_eq!(m["tool_calls"], json!([{"id": "a", "type": "function", "function": {"name": "simulate", "arguments": "{\"end\": 5}"}, "extra_content": {"sig": 1}},
+                                       {"id": "b", "type": "function", "function": {"name": "mca", "arguments": "{}"}}]));
+    // local servers: whole calls that all say index 0, finish_reason "stop"; no id; arguments as an object
+    let (_, c) = openai(&[json!([{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{}"}}]),
+                          json!([{"index": 0, "id": "b", "function": {"name": "y", "arguments": "{}"}}])], "stop").ok().unwrap();
+    assert_eq!(c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["x", "y"]);
+    let (_, c) = openai(&[json!([{"function": {"name": "x", "arguments": {"end": 1}}}])], "stop").ok().unwrap();
+    assert_eq!((c[0].id.as_str(), c[0].args.clone()), ("call_0", Ok(json!({"end": 1}))));
+    // bad JSON is an answer for the model; a call cut by the output limit never runs
+    let bad = [json!([{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{\"end\":"}}])];
+    assert!(openai(&bad, "tool_calls").ok().unwrap().1[0].args.is_err());
+    assert!(openai(&bad, "length").err().unwrap().message.contains("output limit"));
+    assert!(openai(&bad, "content_filter").err().unwrap().message.contains("safety filter"));
+
+    // Anthropic: thinking goes back unchanged with its signature; an empty text block does not
+    let mut r = Reply::default();
+    for e in [json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+              json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}}),
+              json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+              json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t", "name": "simulate", "input": {}}}),
+              json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"end\""}}),
+              json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": ":5}"}}),
+              json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})] { r.anthropic(&e).unwrap(); }
+    let (m, c) = r.finish().ok().unwrap();
+    assert_eq!(c[0].args, Ok(json!({"end": 5})));
+    assert_eq!(m["content"], json!([{"type": "thinking", "thinking": "", "signature": "sig"},
+                                    {"type": "tool_use", "id": "t", "name": "simulate", "input": {"end": 5}}]));
 }
 
 #[test]
@@ -352,10 +431,12 @@ fn claude_cli_fake() {
 fn cli_cancel_kills() {
     fakes();
     let (c, ev, cancel) = ctx();
-    thread::spawn(move || { thread::sleep(Duration::from_millis(1000)); cancel.store(true, Ordering::Relaxed); });
+    // cancel once it has spoken: how long the script takes to start is not what this tests
+    let said = ev.clone();
+    thread::spawn(move || { while deltas(&said).is_empty() { thread::sleep(Duration::from_millis(20)); } cancel.store(true, Ordering::Relaxed); });
     let t0 = Instant::now();
     let r = chat(&c, &json!({"provider": "claude-code", "messages": user("XSLOWX")})).unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed()); // the script sleeps 30 s
     assert_eq!(r["cancelled"], true);
     assert!(r["text"].as_str().unwrap().starts_with("Here is"), "{r} {:?}", deltas(&ev));
 }
@@ -423,6 +504,6 @@ fn no_redirect_and_no_key_in_errors() {
         let e = chat(&c, &json!({"provider": provider, "apiKey": "secret-key", "baseUrl": url, "messages": user("hi")})).unwrap_err();
         assert!(e.message.ends_with("error 401: bad key [API key]"), "{e}");
     }
-    assert!(openai_text(&json!({"error": "model not found"})).is_err());
+    assert!(Reply::default().openai(&json!({"error": "model not found"})).is_err());
     assert!(claude_args("- a list", "", None, None, false, Path::new("/"))[1].starts_with(' '));
 }

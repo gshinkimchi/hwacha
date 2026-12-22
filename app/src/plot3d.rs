@@ -257,7 +257,7 @@ impl Axis {
         let mut v = (self.lo / step).ceil() * step;
         let mut out = vec![];
         while v <= self.hi + step * 1e-6 {
-            let t = if v.abs() < step * 1e-6 { "0".into() } else if step >= 1e-3 && v.abs() < 1e6 { format!("{v:.dec$}") } else { num(v) };
+            let t = if v.abs() < step * 1e-6 { "0".into() } else if step >= 1e-3 && v.abs() < 1e6 { format!("{v:.dec$}") } else if step < 1e-3 { crate::workspaces::tick_num(v, step) } else { num(v) };
             out.push((v, t));
             v += step;
         }

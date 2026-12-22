@@ -216,6 +216,13 @@ pub struct ModelInfo {
     pub rate_rules: Vec<String>,
     pub assignment_rules: Vec<String>,
     pub rule_species: Vec<String>,
+    /// The unit of time the model declares (`unit time_unit = 60 second` gives "min"); None: it declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_unit: Option<String>,
+    /// The unit of the species' concentrations ("mM", "nmol/ml"), when the model declares substance and volume and
+    /// Hwacha shows every species as a concentration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentration_unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -245,6 +252,9 @@ pub struct Named { pub name: String, pub value: f64 }
 #[serde(rename_all = "camelCase")]
 pub struct SteadyState {
     pub value: f64,
+    /// What the reader must know: the state was found by simulation, or why the control coefficients are missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub concentrations: Vec<Named>,
     /// (real, imaginary)
     pub eigen_values: Vec<(f64, f64)>,
@@ -263,23 +273,55 @@ pub fn load(source: &str) -> Result<RoadRunner, Error> {
     Ok(rr)
 }
 
-/// Variables of <assignmentRule variable="..."> in the model's SBML (tellurium_nitro reads them the same way).
+/// Antimony's `time_unit`, as a short name. Only one unit of seconds is a time; others give None.
+fn time_unit(sbml: &str) -> Option<String> {
+    if !sbml.contains("\"time_unit\"") { return None; } // most models: no second read of the SBML
+    let model = sbml_io::read(sbml).ok()?.document.model?;
+    let [u] = model.unit_definitions.iter().find(|d| d.id == "time_unit")?.units.as_slice() else { return None };
+    if u.kind != "second" || u.exponent.unwrap_or(1.0) != 1.0 { return None; }
+    let seconds = u.multiplier.unwrap_or(1.0) * 10f64.powi(u.scale.unwrap_or(0));
+    let named = [(1e-6, "µs"), (1e-3, "ms"), (1.0, "s"), (60.0, "min"), (3600.0, "h"), (86400.0, "days")];
+    Some(named.iter().find(|n| (seconds / n.0 - 1.0).abs() < 1e-9).map_or_else(|| format!("{seconds} s"), |n| n.1.into()))
+}
+
+/// Antimony's `substance` over `volume`, as a short name: moles and items, in litres. Other units give None.
+fn concentration_unit(sbml: &str) -> Option<String> {
+    if !(sbml.contains("\"substance\"") && sbml.contains("\"volume\"")) { return None; }
+    let model = sbml_io::read(sbml).ok()?.document.model?;
+    let one = |id: &str| {
+        let [u] = model.unit_definitions.iter().find(|d| d.id == id)?.units.as_slice() else { return None };
+        (u.exponent.unwrap_or(1.0) == 1.0).then(|| (u.kind.clone(), u.multiplier.unwrap_or(1.0) * 10f64.powi(u.scale.unwrap_or(0))))
+    };
+    let ((substance, n), (volume, v)) = (one("substance")?, one("volume")?);
+    let prefix = |x: f64| [(1.0, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n"), (1e-12, "p"), (1e-15, "f")].iter().find(|p| (x / p.0 - 1.0).abs() < 1e-9).map(|p| p.1);
+    if !matches!(volume.as_str(), "litre" | "liter") { return None; }
+    let per = prefix(v)?;
+    match substance.as_str() {
+        "mole" if per.is_empty() => Some(format!("{}M", prefix(n)?)),
+        "mole" => Some(format!("{}mol/{per}l", prefix(n)?)),
+        "item" if n == 1.0 => Some(format!("items/{per}l")),
+        _ => None,
+    }
+}
+
+/// The ids that the model's assignment rules set.
 pub fn assignment_rule_ids(rr: &RoadRunner) -> Vec<String> {
-    let sbml = rr.get_sbml().unwrap_or_default();
-    sbml.split('<').skip(1).filter_map(|tag| {
-        let tag = &tag[..tag.find('>')?];
-        let name = tag.split(|c: char| c.is_whitespace() || c == '/').next()?;
-        if name.rsplit(':').next() != Some("assignmentRule") { return None; }
-        let i = tag.find(" variable")? + " variable".len();
-        let v = tag[i..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
-        Some(v[..v.find('"')?].to_string())
-    }).collect()
+    rr.get_sbml().and_then(|sbml| roadrunner_nitro::sbml::edit::get_assignment_rule_ids(&sbml)).unwrap_or_default()
 }
 
 /// Species set by assignment rules: roadrunner lists them neither as floating nor boundary.
 pub fn rule_species(rr: &RoadRunner) -> Vec<String> {
     let (params, comps) = (rr.global_parameter_ids(), rr.compartment_ids());
     assignment_rule_ids(rr).into_iter().filter(|s| !params.contains(s) && !comps.contains(s)).collect()
+}
+
+/// Python's repr(float), for the scripts Hwacha writes: fixed for exponents -4..16, else `1e-05` / `1e+16`.
+pub fn py_float(x: f64) -> String {
+    if !x.is_finite() { return if x.is_nan() { "nan".into() } else if x > 0.0 { "inf".into() } else { "-inf".into() }; }
+    let s = format!("{x:e}");
+    let (m, e) = s.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap();
+    if (-4..16).contains(&e) { format!("{x:?}") } else { format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()) }
 }
 
 /// UI names -> roadrunner selectors. Bare species = concentration; "S1'" = d[S1]/dt like COPASI's S1.Rate.
@@ -292,10 +334,17 @@ pub fn selectors(rr: &RoadRunner, names: &[String]) -> Vec<String> {
     }).collect()
 }
 
+/// The one-name form of [`selectors`].
+pub fn selector(rr: &RoadRunner, name: &str) -> String { selectors(rr, &[name.to_string()]).remove(0) }
+
+/// A selector's amount form: `[S1]` -> `S1` (to roadrunner a bare species id is the amount). Others are unchanged.
+pub fn amount(selector: &str) -> &str { selector.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(selector) }
+
 fn species(rr: &RoadRunner) -> Vec<String> { let mut s = rr.floating_ids(); s.extend(rr.boundary_ids()); s }
 
-/// Apply variableValues and the scan point to `rr`, setting initial conditions first.
-pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOptions>) -> Result<(), Error> {
+/// Apply variableValues and the scan point to `rr`, setting initial conditions first. `reset`: the run starts from the
+/// initial state, so initial assignments (`S1 = 2*p`) are evaluated again with the new values.
+pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOptions>, reset: bool) -> Result<(), Error> {
     let mut items = values.clone();
     if let Some(s) = scan {
         items.retain(|(k, _)| *k != s.varying_parameter);
@@ -310,6 +359,11 @@ pub(crate) fn apply(rr: &mut RoadRunner, values: &Values, scan: &Option<ScanOpti
             return Err(Error::value(format!("'{name}' is set by an assignment rule; change the rule or its inputs instead.")));
         }
         rr.set_value(name, *v)?;
+    }
+    if reset {
+        rr.reset()?;
+        // the reset also puts back species and rate-rule targets set by their own id
+        for (name, v) in items.iter().filter(|(name, _)| !name.starts_with("init(")) { rr.set_value(name, *v)?; }
     }
     Ok(())
 }
@@ -326,7 +380,12 @@ fn grid(rr: &mut RoadRunner, p: &TimeCourseRequest, sel: &[String]) -> Result<Ve
 }
 
 #[derive(Default)]
-pub struct Session { source: Option<String>, rr: Option<RoadRunner>, dirty_init: bool }
+pub struct Session {
+    source: Option<String>,
+    rr: Option<RoadRunner>,
+    /// init(...) names set since the model was loaded ("" after a restored state: anything may differ)
+    dirty_init: Vec<String>,
+}
 
 impl Session {
     pub fn new() -> Session { Session::default() }
@@ -337,7 +396,7 @@ impl Session {
     /// because the state file can include initial conditions changed by sliders.
     pub fn restore_state(&mut self, source: &str, path: &std::path::Path) -> Result<(), Error> {
         self.model(Some(source))?.load_state(path).map_err(Error::runtime)?;
-        self.dirty_init = true;
+        self.dirty_init.push(String::new());
         Ok(())
     }
 
@@ -346,32 +405,43 @@ impl Session {
         if let Some(s) = source.filter(|s| Some(*s) != self.source.as_deref()) {
             self.rr = Some(load(s)?);
             self.source = Some(s.to_string());
-            self.dirty_init = false;
+            self.dirty_init.clear();
         }
         self.rr.as_mut().ok_or_else(|| Error::runtime("No model loaded."))
     }
 
     /// resetAll keeps init(...) values set earlier, so a slider moved back to its default would stay applied:
-    /// reload the model instead.
-    fn reset(&mut self) -> Result<&mut RoadRunner, Error> {
-        if self.dirty_init {
+    /// reload the model instead. Not when the coming run sets the same species again (a scan or a drag over an
+    /// initial value): the reload is most of the time of such a point.
+    fn reset(&mut self, values: &Values, scan: &Option<ScanOptions>) -> Result<&mut RoadRunner, Error> {
+        let again = |n: &String| n.starts_with("init([")
+            && (values.iter().any(|(k, _)| k == n) || scan.as_ref().is_some_and(|s| s.varying_parameter == *n));
+        if !self.dirty_init.iter().all(again) {
             self.rr = Some(load(self.source.as_deref().unwrap())?);
-            self.dirty_init = false;
+            self.dirty_init.clear();
         } else {
             self.model(None)?.reset_all()?;
         }
         self.model(None)
     }
 
-    fn apply(&mut self, values: &Values, scan: &Option<ScanOptions>) -> Result<(), Error> {
+    fn apply(&mut self, values: &Values, scan: &Option<ScanOptions>, reset: bool) -> Result<(), Error> {
         // Even if a later setter fails, the initial values may already have changed.
-        self.dirty_init |= values.iter().any(|(name, _)| name.starts_with("init("))
-            || scan.as_ref().is_some_and(|s| s.varying_parameter.starts_with("init("));
-        apply(self.model(None)?, values, scan)
+        for name in values.iter().map(|(name, _)| name).chain(scan.iter().map(|s| &s.varying_parameter)) {
+            if name.starts_with("init(") && !self.dirty_init.contains(name) { self.dirty_init.push(name.clone()); }
+        }
+        apply(self.model(None)?, values, scan, reset)
     }
 
+    /// Load `source` fresh and list its ids and values. The same text again is also a new load: the kept model holds the
+    /// state of its last run. None lists the kept model as it is.
     pub fn load_model(&mut self, source: Option<&str>) -> Result<ModelInfo, Error> {
-        let rr = self.model(source)?;
+        if let Some(s) = source {
+            self.rr = Some(load(s)?);
+            self.source = Some(s.to_string());
+            self.dirty_init.clear();
+        }
+        let rr = self.model(None)?;
         let rules = assignment_rule_ids(rr);
         let vals = |rr: &mut RoadRunner, ids: Vec<String>, conc: bool| -> Result<Values, Error> {
             ids.into_iter().filter(|s| !rules.contains(s))
@@ -379,12 +449,15 @@ impl Session {
         };
         let (f, b, p) = (rr.floating_ids(), rr.boundary_ids(), rr.global_parameter_ids());
         let (fl, bd, pa) = (vals(rr, f, true)?, vals(rr, b, true)?, vals(rr, p, false)?);
+        let sbml = rr.get_sbml().unwrap_or_default();
         Ok(ModelInfo {
             floating_species: fl, boundary_species: bd, parameters: pa,
             reactions: rr.reaction_ids(),
             rate_rules: rr.rate_rule_ids(),
             assignment_rules: rr.global_parameter_ids().into_iter().filter(|p| rules.contains(p)).collect(),
             rule_species: rule_species(rr),
+            time_unit: time_unit(&sbml),
+            concentration_unit: concentration_unit(&sbml),
         })
     }
 
@@ -395,27 +468,28 @@ impl Session {
         if p.stochastic.is_some() {
             return gillespie(self.source.as_deref().unwrap(), p, cancel);
         }
-        if p.reset_initial_conditions { self.reset()?; }
-        self.apply(&p.variable_values, &p.parameter_scan_options)?;
+        if p.reset_initial_conditions { self.reset(&p.variable_values, &p.parameter_scan_options)?; }
+        self.apply(&p.variable_values, &p.parameter_scan_options, p.reset_initial_conditions)?;
         p.integrator.apply(self.model(None)?)?;
         let sel = time_first(&p.selection_list);
         let rows = grid(self.model(None)?, p, &sel)?;
         Ok(TimeCourse { column_names: sel, rows, ..Default::default() })
     }
 
-    fn solve_steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<(&mut RoadRunner, f64), Error> {
+    /// The model at its steady state, |d[S]/dt| there, and the simulated time that led to it (None: the solver alone).
+    fn solve_steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<(&mut RoadRunner, f64, Option<f64>), Error> {
         self.model(source)?;
-        self.reset()?;
-        self.apply(&p.variable_values, &p.parameter_scan_options)?;
+        self.reset(&p.variable_values, &p.parameter_scan_options)?;
+        self.apply(&p.variable_values, &p.parameter_scan_options, true)?;
         let rr = self.model(None)?;
         p.solver.apply(rr)?;
-        let value = rr.steady_state()?;
-        Ok((rr, value))
+        let (value, settled) = find_steady_state(rr)?;
+        Ok((rr, value, settled))
     }
 
     /// Solve a scan point and read the selected species and ODE states at equilibrium.
     pub fn steady_state_selected(&mut self, source: Option<&str>, p: &SteadyStateRequest, selection: &[String]) -> Result<(f64, Vec<Named>), Error> {
-        let (rr, value) = self.solve_steady_state(source, p)?;
+        let (rr, value, _) = self.solve_steady_state(source, p)?;
         let mut available = species(rr);
         available.extend(rule_species(rr));
         available.extend(rr.rate_rule_ids());
@@ -426,26 +500,35 @@ impl Session {
     }
 
     pub fn steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<SteadyState, Error> {
-        let (rr, value) = self.solve_steady_state(source, p)?;
+        let (rr, value, settled) = self.solve_steady_state(source, p)?;
         let (nf, nr) = (rr.floating_ids().len(), rr.reaction_ids().len());
         let mca = nf > 0 && nr > 0;
         let eigen_values = if nf > 0 { rr.full_eigenvalues()? } else { vec![] };
         let jacobian = if nf > 0 { named(rr.full_jacobian()?) } else { NamedMatrix::default() };
-        let concentration_control = if mca { named(rr.cc_matrix(true)?) } else { NamedMatrix::default() };
-        let flux_control = if mca { named(rr.fcc_matrix(true)?) } else { NamedMatrix::default() };
+        let mut notes = vec![];
+        if let Some(t) = settled {
+            notes.push(format!("The model has events or time in its rates, so no solver applies. This is the state it settled into by t = {t:e}."));
+        }
+        // a singular Jacobian (or events) has no control coefficients: the concentrations still stand
+        let (concentration_control, flux_control) = if !mca { Default::default() } else {
+            match rr.cc_matrix(true).and_then(|c| Ok((named(c), named(rr.fcc_matrix(true)?)))) {
+                Ok(m) => m,
+                Err(e) => { notes.push(format!("No control coefficients. {e}.")); Default::default() }
+            }
+        };
         let elasticities = if mca { named(rr.elasticity_matrix(true)?) } else { NamedMatrix::default() };
         // COPASI lists every species (floating, boundary, rule-defined) in its steady-state table
         let sp = species(rr);
         let mut keys: Vec<(String, String)> = sp.iter().map(|s| (s.clone(), format!("[{s}]"))).collect();
         keys.extend(rule_species(rr).into_iter().filter(|s| !sp.contains(s)).map(|s| (s.clone(), s)));
         let concentrations = keys.into_iter().map(|(name, k)| Ok(Named { name, value: rr.get_value(&k)? })).collect::<Result<_, Error>>()?;
-        Ok(SteadyState { value, concentrations, eigen_values, jacobian, concentration_control, flux_control, elasticities })
+        Ok(SteadyState { value, notes, concentrations, eigen_values, jacobian, concentration_control, flux_control, elasticities })
     }
 
     pub fn bode(&mut self, source: Option<&str>, p: &BodeRequest) -> Result<BodeResult, Error> {
         self.model(source)?;
-        self.reset()?;
-        self.apply(&p.variable_values, &None)?;
+        self.reset(&p.variable_values, &None)?;
+        self.apply(&p.variable_values, &None, true)?;
         let rr = self.model(None)?;
         let rate_rules = rr.rate_rule_ids();
         if let Some(output) = p.outputs.iter().find(|name| rate_rules.contains(name)) {
@@ -460,6 +543,48 @@ impl Session {
         Ok(BodeResult { input: b.input, outputs: b.outputs, frequency: b.frequency, hz: b.hz,
                         magnitude: b.magnitude, magnitude_db: b.magnitude_db, phase: b.phase, unstable: b.unstable })
     }
+}
+
+/// The steady state from the initial state: (|d[S]/dt| there, the time it took to settle when only that shows it).
+/// Where the solver finds none, the model is followed in time and the solver starts again from there. A model with events
+/// or time in its rates has no solver: it is steady when its state at t = 1e5 and 1e6 is the same and hardly changes.
+pub(crate) fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>), Error> {
+    if let Ok(value) = rr.steady_state() { return Ok((value, None)); }
+    let (species, rules) = (rr.floating_ids(), rr.rate_rule_ids());
+    let names: Vec<String> = species.iter().chain(rules.iter().filter(|r| !species.contains(r))).cloned().collect();
+    let sel: Vec<String> = selectors(rr, &names).into_iter().chain(selectors(rr, &names.iter().map(|n| format!("{n}'")).collect::<Vec<_>>())).collect();
+    // reset() keeps the parameters that an event changed on the way
+    let rules = assignment_rule_ids(rr);
+    let parameters = rr.global_parameter_ids().into_iter().filter(|p| !rules.contains(p)).map(|p| Ok((rr.get_value(&p)?, p))).collect::<Result<Vec<_>, Error>>()?;
+    let (mut before, mut why) = (vec![], String::new());
+    for end in [1e2, 1e3, 1e4, 1e5, 1e6] {
+        for (v, p) in &parameters { rr.set_value(p, *v)?; }
+        rr.reset()?;
+        (rr.start, rr.end, rr.points, rr.times) = (0.0, end, 2, None);
+        if let Err(e) = rr.simulate() {
+            if why.is_empty() { why = format!("the simulation stopped before t = {end:e}: {e}"); }
+            break;
+        }
+        let state = sel.iter().map(|s| rr.get_value(s)).collect::<Result<Vec<f64>, _>>()?;
+        let (x, rate) = state.split_at(names.len());
+        let top = x.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+        let scale = |i: usize| x[i].abs() + 1e-9 * top;
+        let near = |y: &[f64], tol: f64| y.len() == x.len() && x.iter().zip(y).enumerate().all(|(i, (a, b))| (a - b).abs() <= tol * scale(i));
+        // a singular Jacobian has a continuum of steady states: only the one that the model runs into is the answer
+        if let Ok(value) = rr.steady_state() {
+            let y = sel[..names.len()].iter().map(|s| rr.get_value(s)).collect::<Result<Vec<f64>, _>>()?;
+            if near(&y, 1e-3) { return Ok((value, None)); }
+        }
+        let same = near(&before, 1e-6);
+        let drift = |i: usize| rate[i].abs() * end / scale(i).max(f64::MIN_POSITIVE);
+        let Some(i) = (0..x.len()).max_by(|a, b| drift(*a).total_cmp(&drift(*b))) else { break };
+        if end == 1e6 && same && drift(i) <= 1e-6 {
+            return Ok((rate[..species.len()].iter().map(|r| r * r).sum::<f64>().sqrt(), Some(end)));
+        }
+        why = format!("at t = {end:e}, {} still changes by {:.3e} per unit of time", names[i], rate[i]);
+        before = x.to_vec();
+    }
+    Err(Error::runtime(format!("No steady state found: {why}. The model may not have one.")))
 }
 
 fn time_first(names: &[String]) -> Vec<String> {
@@ -488,13 +613,15 @@ pub fn gillespie_with_progress(source: &str, p: &TimeCourseRequest, traces: usiz
     if !p.reset_initial_conditions {
         return Err(Error::value("Stochastic runs start from the initial conditions; turn on 'Reset initial conditions'."));
     }
+    // the engine checks the points but not the range: NaN never returns, a reversed one is a flat line
+    if !(p.end_time > p.start_time && (p.end_time - p.start_time).is_finite()) {
+        return Err(Error::value("need end > start and at least 2 points"));
+    }
     let sel = time_first(&p.selection_list);
     let mut g = load(source)?;
-    apply(&mut g, &p.variable_values, &p.parameter_scan_options)?;
-    g.reset()?; // init(...) values into the state
+    apply(&mut g, &p.variable_values, &p.parameter_scan_options, true)?;
     // species as amounts (molecule counts), what Gillespie counts: a bare id is the amount, [S1] the concentration
-    let s: Vec<String> = selectors(&g, &sel).into_iter()
-        .map(|x| x.strip_prefix('[').and_then(|y| y.strip_suffix(']')).map_or(x.clone(), str::to_string)).collect();
+    let s: Vec<String> = selectors(&g, &sel).iter().map(|x| amount(x).to_string()).collect();
     g.set_selections(&s)?;
     // a rate like k*S*S stays positive at S = 1: without this, S2 + S2 -> .. took S to -1, -3, .. and
     // the growing rate froze time. Blocking such a firing is the same process with that rate 0 there.

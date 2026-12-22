@@ -81,7 +81,7 @@ when its substrate does) or from solver error.
 ### 5. Stiffness
 
 What it tests: the eigenvalues of the full Jacobian at the initial state. It keeps the
-absolute real parts above 1e-12, and if at least two remain, takes largest / smallest.
+absolute real parts above 1e-12 or 1e-14 of the largest eigenvalue, whichever is greater, and if at least two remain, takes largest / smallest.
 
 | Finding | Severity | Meaning |
 |---|---|---|

@@ -9,7 +9,7 @@ pub mod annotate;
 mod miriam;
 
 use hwacha_engine::serde_json::{json, Map, Value};
-use hwacha_engine::{Ctx, Error, Handler, RoadRunner};
+use hwacha_engine::{amount, py_float, Ctx, Error, Handler, RoadRunner};
 use std::io::Write;
 
 pub const SEDML_NS: &str = "http://sed-ml.org/sed-ml/level1/version4";
@@ -33,7 +33,11 @@ fn tc(rr: &RoadRunner, p: &Value) -> Result<(f64, f64, usize, Vec<String>), Erro
     }
     let sel: Vec<String> = match p.get("selections").and_then(Value::as_array).filter(|a| !a.is_empty()) {
         Some(a) => a.iter().map(|v| v.as_str().map(String::from).ok_or_else(|| Error::value("selections must be strings"))).collect::<Result<_, _>>()?,
-        None => rr.floating_ids(),
+        None => { // floating species, then ODE states, as the time course does
+            let (mut ids, states) = (rr.floating_ids(), rr.rate_rule_ids());
+            ids.retain(|s| !states.contains(s));
+            [ids, states].concat()
+        }
     };
     Ok((start, end, n as usize, sel.into_iter().filter(|s| s != "time").collect()))
 }
@@ -98,13 +102,20 @@ fn antimony(ctx: &Ctx, _: &Value) -> Result<Value, Error> {
     Ok(json!({"antimony": ctx.source().ok_or_else(|| Error::runtime("No model loaded."))?}))
 }
 
-/// Python's repr(float): fixed for exponents -4..16, else `1e-05` / `1e+16`.
-pub fn py_float(x: f64) -> String {
-    if !x.is_finite() { return if x.is_nan() { "nan".into() } else if x > 0.0 { "inf".into() } else { "-inf".into() }; }
-    let s = format!("{x:e}");
-    let (m, e) = s.split_once('e').unwrap();
-    let e: i32 = e.parse().unwrap();
-    if (-4..16).contains(&e) { format!("{x:?}") } else { format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()) }
+/// The solver settings the user changed (Time Course > Solver settings): (RoadRunner name, KiSAO number, value).
+fn solver_changes(p: &Value) -> Vec<(&'static str, &'static str, String)> {
+    let Ok(set) = hwacha_engine::serde_json::from_value::<hwacha_engine::IntegratorSettings>(p["integrator"].clone()) else { return vec![] };
+    let all = |s: hwacha_engine::IntegratorSettings| [
+        ("relative_tolerance", "0000209", py_float(s.relative_tolerance)),
+        ("absolute_tolerance", "0000211", py_float(s.absolute_tolerance)),
+        ("stiff", "0000671", s.stiff.to_string()),
+        ("maximum_bdf_order", "0000220", s.maximum_bdf_order.to_string()),
+        ("maximum_num_steps", "0000415", s.maximum_num_steps.to_string()),
+        ("maximum_time_step", "0000467", py_float(s.maximum_time_step)),
+        ("minimum_time_step", "0000485", py_float(s.minimum_time_step)),
+        ("initial_time_step", "0000559", py_float(s.initial_time_step)),
+    ];
+    all(set).into_iter().zip(all(Default::default())).filter(|(a, b)| a != b).map(|(a, _)| a).collect()
 }
 
 /// A script for the user's own Python + tellurium_nitro that repeats the simulation (text only).
@@ -115,32 +126,30 @@ fn python(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
         let src = session.source().unwrap_or_default().to_owned();
         let rr = session.model(None)?;
         let (start, end, n, sel) = tc(rr, p)?;
-        let species = [rr.floating_ids(), rr.boundary_ids()].concat();
+        let sel = hwacha_engine::selectors(rr, &sel);
         let variables = if stochastic.is_some() {
-            hwacha_engine::selectors(rr, &sel).into_iter().map(|s| {
-                let amount = s.strip_prefix('[').and_then(|name| name.strip_suffix(']')).unwrap_or(&s);
-                json!(amount).to_string()
-            }).collect::<Vec<_>>()
+            sel.iter().map(|s| json!(amount(s)).to_string()).collect::<Vec<_>>()
         } else {
-            sel.iter().map(|s| if species.contains(s) { format!("'[{s}]'") } else { format!("'{s}'") }).collect()
+            rr.set_selections(&sel)?; // an unknown id is an error here, not in the user's Python
+            sel.iter().map(|s| if s.contains('\'') { json!(s).to_string() } else { format!("'{s}'") }).collect() // [S1]'
         };
         let cols: Vec<_> = std::iter::once("'time'".to_string()).chain(variables).collect();
         (src, start, end, n, cols)
     };
     let (start, end, cols) = (py_float(start), py_float(end), cols.join(", "));
+    let mut values = String::new();
+    for item in p["values"].as_array().into_iter().flatten() {
+        let (Some(name), Some(value)) = (item[0].as_str(), item[1].as_f64()) else {
+            return Err(Error::value("Expected slider name and value."));
+        };
+        // RoadRunner resets parameters between simulations, so write to the initial value.
+        let name = if name.starts_with("init(") { name.to_owned() } else { format!("init({name})") };
+        values.push_str(&format!("r[{}] = {}\n", json!(name), py_float(value)));
+    }
     let (description, code) = if let Some(run) = stochastic {
         let seed = run["seed"].as_u64().ok_or_else(|| Error::value("A stochastic seed is required."))?;
         let repeats = run["repeats"].as_u64().filter(|n| *n > 0).ok_or_else(|| Error::value("Repeats must be at least 1."))?;
         let points = if run["fixedGrid"].as_bool().unwrap_or(true) { format!(", {n}") } else { String::new() };
-        let mut values = String::new();
-        for item in p["values"].as_array().into_iter().flatten() {
-            let (Some(name), Some(value)) = (item[0].as_str(), item[1].as_f64()) else {
-                return Err(Error::value("Expected slider name and value."));
-            };
-            // RoadRunner resets parameters between simulations, so write to the initial value.
-            let name = if name.starts_with("init(") { name.to_owned() } else { format!("init({name})") };
-            values.push_str(&format!("r[{}] = {}\n", json!(name), py_float(value)));
-        }
         ("stochastic simulation", format!(r#"r.setIntegrator('gillespie')
 r.integrator.setValue('nonnegative', True)
 r.integrator.setValue('maximum_num_steps', {})
@@ -160,25 +169,10 @@ r.integrator.setValue('variable_step_size', True)
 r.show()
 "#, hwacha_engine::MAX_FIRINGS_PER_INTERVAL))
     } else {
-        // solver settings the user changed (Time Course > Solver settings), as RoadRunner integrator values
-        let mut solver = String::new();
-        if let Ok(set) = hwacha_engine::serde_json::from_value::<hwacha_engine::IntegratorSettings>(p["integrator"].clone()) {
-            let d = hwacha_engine::IntegratorSettings::default();
-            let flag = |b: bool| if b { "True" } else { "False" }.to_string();
-            for (name, value, default) in [
-                ("relative_tolerance", py_float(set.relative_tolerance), py_float(d.relative_tolerance)),
-                ("absolute_tolerance", py_float(set.absolute_tolerance), py_float(d.absolute_tolerance)),
-                ("stiff", flag(set.stiff), flag(d.stiff)),
-                ("maximum_bdf_order", set.maximum_bdf_order.to_string(), d.maximum_bdf_order.to_string()),
-                ("maximum_num_steps", set.maximum_num_steps.to_string(), d.maximum_num_steps.to_string()),
-                ("maximum_time_step", py_float(set.maximum_time_step), py_float(d.maximum_time_step)),
-                ("minimum_time_step", py_float(set.minimum_time_step), py_float(d.minimum_time_step)),
-                ("initial_time_step", py_float(set.initial_time_step), py_float(d.initial_time_step)),
-            ] {
-                if value != default { solver.push_str(&format!("r.integrator.setValue('{name}', {value})\n")); }
-            }
-        }
-        ("time course", format!("{solver}result = r.simulate({start}, {end}, {n})\nr.plot(result)\n"))
+        let flag = |v: String| match v.as_str() { "true" => "True".into(), "false" => "False".into(), _ => v };
+        let solver: String = solver_changes(p).into_iter().map(|(name, _, v)| format!("r.integrator.setValue('{name}', {})\n", flag(v))).collect();
+        if !values.is_empty() { values.push_str("r.reset()\n"); }
+        ("time course", format!("{solver}{values}result = r.simulate({start}, {end}, {n})\nr.plot(result)\n"))
     };
     let src = src.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
     Ok(json!({"python": format!(r#""""Exported from Hwacha: reproduces the current {description}."""
@@ -217,6 +211,10 @@ pub fn sedml_of(rr: &RoadRunner, p: &Value) -> Result<String, Error> {
             curves.push(format!("      <curve id=\"c_{var}\" name={} xDataReference=\"dg_time\" yDataReference=\"dg_{var}\" type=\"points\"/>", q(&var)));
         }
     }
+    let changed: String = solver_changes(p).into_iter()
+        .map(|(name, kisao, v)| format!("\n          <algorithmParameter kisaoID=\"KISAO:{kisao}\" name=\"{name}\" value=\"{v}\"/>")).collect();
+    let algorithm = if changed.is_empty() { format!("<algorithm kisaoID=\"{CVODE}\"/>") }
+        else { format!("<algorithm kisaoID=\"{CVODE}\">\n        <listOfAlgorithmParameters>{changed}\n        </listOfAlgorithmParameters>\n      </algorithm>") };
     Ok(format!(r#"<?xml version="1.0" encoding="UTF-8"?>
 <sedML xmlns="{SEDML_NS}" xmlns:sbml="http://www.sbml.org/sbml/level3/version2/core" level="1" version="4">
   <listOfModels>
@@ -224,7 +222,7 @@ pub fn sedml_of(rr: &RoadRunner, p: &Value) -> Result<String, Error> {
   </listOfModels>
   <listOfSimulations>
     <uniformTimeCourse id="sim1" initialTime="{s}" outputStartTime="{s}" outputEndTime="{e}" numberOfSteps="{}">
-      <algorithm kisaoID="{CVODE}"/>
+      {algorithm}
     </uniformTimeCourse>
   </listOfSimulations>
   <listOfTasks>

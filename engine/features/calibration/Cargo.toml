@@ -15,4 +15,5 @@ rayon = "1.12"     # parallel simulations on private models
 regex = "1"        # header / antimony patterns of the Python port (lazy groups, \b)
 libm = "0.2"       # tgamma for the dual-annealing visiting distribution
 antimony.workspace = true  # Antimony -> SBML for the engine's fitting core
+hwacha-pathway = { path = "../pathway" }  # set_values: the fitted values into the model text
 hwacha-sbml-import = { path = "../sbmlimport" }  # PEtab import: the SBML model -> Antimony

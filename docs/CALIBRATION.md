@@ -104,7 +104,7 @@ The engine never claims to have found the global optimum. Global methods and mul
 - **Trajectories.** Each experiment is simulated on 201 points from 0 to its last time, merged with the data
   times. Engine methods use `simulate_measurements` on these points. Residuals (sim − data) are reported at the data times, with `null` where a value is missing.
 - **Fitted model.** `antimony` is the editor text with the top-level `id = value` statements of the fitted
-  parameters replaced. Comments, `/* */` blocks and `:=` rules are left unchanged. Ids with no such statement
+  parameters replaced, and of the fixed parameters whose value is not the model's, so the text gives the fit again. Comments, `/* */` blocks and `:=` rules are left unchanged. Ids with no such statement
   are added before the final `end`, or at the end of a flat model.
 
 ## Progress and cancel

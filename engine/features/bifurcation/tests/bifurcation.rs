@@ -170,3 +170,27 @@ fn boundary_species_as_parameter() {
     assert_eq!(folds.len(), 2, "{:#}", r["special"]);
     for f in folds { close(f["p"].as_f64().unwrap().abs(), 2.0 / (3.0 * 3f64.sqrt()), 1e-8, "fold |Xo|"); }
 }
+
+/// In a compartment of volume 2 a boundary species is varied by its concentration, as the model text and the species
+/// axis give it: S = 2 X, from X = 4.
+#[test]
+fn boundary_species_parameter_is_a_concentration() {
+    let src = "compartment C = 2; species S in C, $X in C; J1: X -> S; k1*X*C; J2: S -> ; k2*S*C; k1 = 1; k2 = 0.5; X = 4; S = 0";
+    let (_, setup) = hwacha_bifurcation::handlers()[1];
+    let s = setup(&Ctx::for_source(src).unwrap(), &json!({})).unwrap();
+    assert!(s["parameters"].as_array().unwrap().contains(&json!({"id": "X", "value": 4.0})), "{s}");
+    let r = call(src, json!({"parameter": "X", "min": 1, "max": 5})).unwrap();
+    assert_eq!(r["start"], 4.0);
+    for p in r["branches"].as_array().unwrap().iter().flat_map(|b| b["points"].as_array().unwrap()) {
+        close(p["u"][0].as_f64().unwrap(), 2.0 * p["p"].as_f64().unwrap(), 1e-6, "S");
+    }
+}
+
+/// A zero step repeated the start point up to maxPoints; a negative one swapped the directions.
+#[test]
+fn max_step_must_be_positive() {
+    for s in [0.0, -1.0] {
+        let e = call(CUBIC, json!({"parameter": "k", "min": -1, "max": 1, "maxStep": s})).unwrap_err();
+        assert!(e.contains("maxStep must be positive"), "{e}");
+    }
+}

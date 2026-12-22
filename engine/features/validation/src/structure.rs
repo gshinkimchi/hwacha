@@ -108,7 +108,9 @@ fn checks(rr: &mut RoadRunner, out: &mut Vec<Value>, t_end: f64) -> Result<Strin
     rr.reset_all()?;
     if !rr.floating_ids().is_empty() {
         let ev = rr.full_eigenvalues()?;
-        let re: Vec<f64> = ev.iter().map(|e| e.0.abs()).filter(|x| *x > 1e-12).collect();
+        // a conserved moiety's zero eigenvalue comes back as rounding noise of the largest one
+        let cut = ev.iter().fold(1e-12f64, |m, e| m.max(1e-14 * e.0.hypot(e.1)));
+        let re: Vec<f64> = ev.iter().map(|e| e.0.abs()).filter(|x| *x > cut).collect();
         if re.len() >= 2 {
             let ratio = re.iter().fold(f64::MIN, |a, &b| a.max(b)) / re.iter().fold(f64::MAX, |a, &b| a.min(b));
             if ratio > 1e3 {
@@ -131,7 +133,7 @@ fn checks(rr: &mut RoadRunner, out: &mut Vec<Value>, t_end: f64) -> Result<Strin
         }
     };
     let v = rr.reaction_rates()?;
-    if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
+    if !v.iter().all(|x| x.is_finite()) {
         out.push(finding("warning", format!("Reaction rates at {where_from} are not finite."), None, json!({"rates": v})));
         return Ok(where_from);
     }
