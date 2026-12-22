@@ -309,6 +309,116 @@ fn overview(ui: &mut egui::Ui, review: &Review, suggestions: &Suggestions, palet
     }
 }
 
+/// One element's line: (Details was clicked, the whole line, Some(accept) for Accept or Reject).
+fn element_row(
+    ui: &mut egui::Ui,
+    element: &Element,
+    candidates: &RowSuggestions,
+    pack: Option<&'static kpack::Pack>,
+    open: bool,
+    selected: bool,
+    palette: &Palette,
+) -> (bool, egui::Response, Option<bool>) {
+    let selected_bg = palette.card.lerp_to_gamma(palette.focus, 0.14);
+    let hover_bg = palette.card.lerp_to_gamma(palette.text, 0.07);
+    let mut action = None;
+    let (button, response) = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(("annotation-row", &element.id))
+                .sense(Sense::click()),
+            |ui| {
+                let response = ui.response();
+                let mut row = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .corner_radius(6)
+                    .fill(if open || selected {
+                        selected_bg
+                    } else {
+                        palette.card
+                    })
+                    .begin(ui);
+                let row_ui = &mut row.content_ui;
+                row_ui.style_mut().interaction.selectable_labels = false;
+                row_ui.set_min_width(row_ui.available_width());
+                let status = Status::for_row(element, candidates);
+                let color = status.color(row_ui, palette);
+                let button = row_ui
+                    .horizontal_wrapped(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(
+                            egui::vec2(10.0, 10.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        if element.name == element.id {
+                            ui.label(
+                                RichText::new(&element.id).strong().monospace(),
+                            );
+                        } else {
+                            ui.strong(&element.name);
+                            ui.label(
+                                RichText::new(&element.id)
+                                    .monospace()
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        let choice = if status == Status::Identified {
+                            candidates.identified.first()
+                        } else {
+                            candidates.choices.first()
+                        };
+                        if let (Some(pack), Some(choice)) = (pack, choice) {
+                            let label = choice.label(pack);
+                            if let Some(uri) = choice.uris(pack).first() {
+                                source_link(ui, label, uri);
+                            } else {
+                                ui.label(label);
+                            }
+                            if let Some(other) = choice
+                                .synonyms(pack)
+                                .find(|syn| !syn.eq_ignore_ascii_case(label))
+                            {
+                                ui.label(
+                                    RichText::new(format!("also {other}"))
+                                        .color(palette.text_muted),
+                                );
+                            }
+                        }
+                        if matches!(status, Status::Suggested(_)) {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .corner_radius(4)
+                                .stroke(egui::Stroke::new(1.0, color))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(status.label())
+                                            .small()
+                                            .color(color),
+                                    )
+                                });
+                            if outline(ui, "Accept").clicked() {
+                                action = Some(true);
+                            }
+                            if outline(ui, "Reject").clicked() {
+                                action = Some(false);
+                            }
+                        } else {
+                            ui.label(RichText::new(status.label()).color(color));
+                        }
+                        outline(ui, if open { "Hide" } else { "Details" }).clicked()
+                    })
+                    .inner;
+                if response.contains_pointer() && !open && !selected {
+                    row.frame.fill = hover_bg;
+                }
+                row.end(ui);
+                (button, response)
+            },
+        )
+        .inner;
+    (button, response, action)
+}
+
 fn change_choice(ctx: &mut AppCtx, id: &str, choice: Choice, accept: bool, pack: &kpack::Pack) {
     if accept {
         edit(ctx, &Subject::Element(id.to_owned()), |annotation| {
@@ -377,129 +487,11 @@ impl Annotate {
             ui.scope_id().with("annotation-review"),
             Sense::focusable_noninteractive(),
         );
-        let picked_tab = ui
-            .horizontal_wrapped(|ui| {
-                ui.heading("Annotation review");
-                if ui
-                    .add(Button::new("Undo").outline().enabled(ctx.editor_history.0))
-                    .clicked()
-                {
-                    ctx.model_edit = Some(ModelEdit::Undo);
-                    scope.request_focus();
-                }
-                if ui
-                    .add(Button::new("Redo").outline().enabled(ctx.editor_history.1))
-                    .clicked()
-                {
-                    ctx.model_edit = Some(ModelEdit::Redo);
-                    scope.request_focus();
-                }
-                if outline(ui, "Import annotations from SBML…").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("SBML", &["xml", "sbml"])
-                        .pick_file()
-                {
-                    let imported = std::fs::read_to_string(path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|xml| {
-                            hwacha_sbml_import::annotations::import_annotations(
-                                ctx.antimony(),
-                                &xml,
-                            )
-                        });
-                    match imported {
-                        Ok((text, copied, missing)) => {
-                            ctx.model_edit = Some(ModelEdit::Replace(text));
-                            self.import_summary = Some((copied, missing));
-                        }
-                        Err(error) => ctx.error(error),
-                    }
-                }
-                if outline(ui, "Export annotated SBML…").clicked() {
-                    ctx.export_sbml = true;
-                }
-                ui.end_row();
-                overview(ui, review, suggestions, &palette);
-                if let Some(error) = error {
-                    ui.end_row();
-                    ui.label(format!("Offline suggestions unavailable: {error}"));
-                }
-                if let Some(pack) = pack {
-                    ui.end_row();
-                    let high: Vec<_> = review
-                        .elements
-                        .iter()
-                        .filter_map(|element| {
-                            let row = suggestions.row(&element.id);
-                            (Status::for_row(element, row) == Status::Suggested(Confidence::High))
-                                .then(|| row.choices.first().map(|choice| (&element.id, *choice)))
-                                .flatten()
-                        })
-                        .collect();
-                    if ui
-                        .add(
-                            Button::new("Accept all high-confidence")
-                                .outline()
-                                .enabled(!high.is_empty()),
-                        )
-                        .clicked()
-                    {
-                        match Review::revise(ctx.antimony(), |review| {
-                            let choices: std::collections::HashMap<_, _> =
-                                high.into_iter().collect();
-                            for element in &mut review.elements {
-                                if let Some(choice) = choices.get(&element.id) {
-                                    choice.accept(pack, &mut element.annotation);
-                                }
-                            }
-                            Ok(true)
-                        }) {
-                            Ok(text) => ctx.model_edit = Some(ModelEdit::Replace(text)),
-                            Err(error) => ctx.error(error),
-                        }
-                        scope.request_focus();
-                    }
-                }
-                ui.end_row();
-                let old = self.tab;
-                for (i, (name, _)) in TABS.iter().enumerate() {
-                    if ui.selectable_value(&mut self.tab, i, *name).clicked() {
-                        scope.request_focus();
-                    }
-                }
-                old != self.tab
-            })
-            .inner;
+        let picked_tab = self.toolbar(ui, ctx, review, suggestions, pack, error, &scope);
         ui.separator();
 
         if scope.has_focus() {
-            let (tab, escape, undo, redo) = ui.input_mut(|i| {
-                (
-                    [Key::Num1, Key::Num2, Key::Num3, Key::Num4]
-                        .into_iter()
-                        .position(|key| i.consume_key(Modifiers::NONE, key)),
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_shortcut(&crate::editor::UNDO)
-                        || i.consume_key(Modifiers::CTRL, Key::Z),
-                    i.consume_shortcut(&crate::editor::REDO)
-                        || i.consume_shortcut(&crate::editor::REDO_Y)
-                        || i.consume_key(Modifiers::CTRL, Key::Y),
-                )
-            });
-            if let Some(tab) = tab {
-                self.tab = tab;
-                self.cursor = None;
-            }
-            if escape {
-                self.open = None;
-                self.pinned_chip = None;
-            }
-            if undo {
-                ctx.model_edit = Some(ModelEdit::Undo);
-            }
-            if redo {
-                ctx.model_edit = Some(ModelEdit::Redo);
-            }
+            self.keys(ui, ctx);
         }
         if picked_tab {
             self.cursor = None;
@@ -578,104 +570,9 @@ impl Annotate {
                 for element in rows {
                     let open = self.open.as_deref() == Some(&element.id);
                     let selected = self.cursor.as_deref() == Some(&element.id);
-                    let selected_bg = palette.card.lerp_to_gamma(palette.focus, 0.14);
-                    let hover_bg = palette.card.lerp_to_gamma(palette.text, 0.07);
                     let candidates = suggestions.row(&element.id);
-                    let mut action = None;
-                    let (button, response) = ui
-                        .scope_builder(
-                            egui::UiBuilder::new()
-                                .id_salt(("annotation-row", &element.id))
-                                .sense(Sense::click()),
-                            |ui| {
-                                let response = ui.response();
-                                let mut row = egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
-                                    .corner_radius(6)
-                                    .fill(if open || selected {
-                                        selected_bg
-                                    } else {
-                                        palette.card
-                                    })
-                                    .begin(ui);
-                                let row_ui = &mut row.content_ui;
-                                row_ui.style_mut().interaction.selectable_labels = false;
-                                row_ui.set_min_width(row_ui.available_width());
-                                let status = Status::for_row(element, candidates);
-                                let color = status.color(row_ui, &palette);
-                                let button = row_ui
-                                    .horizontal_wrapped(|ui| {
-                                        let (dot, _) = ui.allocate_exact_size(
-                                            egui::vec2(10.0, 10.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(dot.center(), 3.5, color);
-                                        if element.name == element.id {
-                                            ui.label(
-                                                RichText::new(&element.id).strong().monospace(),
-                                            );
-                                        } else {
-                                            ui.strong(&element.name);
-                                            ui.label(
-                                                RichText::new(&element.id)
-                                                    .monospace()
-                                                    .color(palette.text_muted),
-                                            );
-                                        }
-                                        let choice = if status == Status::Identified {
-                                            candidates.identified.first()
-                                        } else {
-                                            candidates.choices.first()
-                                        };
-                                        if let (Some(pack), Some(choice)) = (pack, choice) {
-                                            let label = choice.label(pack);
-                                            if let Some(uri) = choice.uris(pack).first() {
-                                                source_link(ui, label, uri);
-                                            } else {
-                                                ui.label(label);
-                                            }
-                                            if let Some(other) = choice
-                                                .synonyms(pack)
-                                                .find(|syn| !syn.eq_ignore_ascii_case(label))
-                                            {
-                                                ui.label(
-                                                    RichText::new(format!("also {other}"))
-                                                        .color(palette.text_muted),
-                                                );
-                                            }
-                                        }
-                                        if matches!(status, Status::Suggested(_)) {
-                                            egui::Frame::NONE
-                                                .inner_margin(egui::Margin::symmetric(5, 1))
-                                                .corner_radius(4)
-                                                .stroke(egui::Stroke::new(1.0, color))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(status.label())
-                                                            .small()
-                                                            .color(color),
-                                                    )
-                                                });
-                                            if outline(ui, "Accept").clicked() {
-                                                action = Some(true);
-                                            }
-                                            if outline(ui, "Reject").clicked() {
-                                                action = Some(false);
-                                            }
-                                        } else {
-                                            ui.label(RichText::new(status.label()).color(color));
-                                        }
-                                        outline(ui, if open { "Hide" } else { "Details" }).clicked()
-                                    })
-                                    .inner;
-                                if response.contains_pointer() && !open && !selected {
-                                    row.frame.fill = hover_bg;
-                                }
-                                row.end(ui);
-                                (button, response)
-                            },
-                        )
-                        .inner;
+                    let (button, response, action) =
+                        element_row(ui, element, candidates, pack, open, selected, &palette);
                     if let (Some(accept), Some(pack), Some(choice)) =
                         (action, pack, candidates.choices.first())
                     {
@@ -713,50 +610,201 @@ impl Annotate {
                         break;
                     }
                     if open {
-                        ui.indent(("annotation-details", &element.id), |ui| {
-                            let details = self.details_for(
-                                review,
-                                Subject::Element(element.id.clone()),
-                                &if element.kind == Kind::Reaction {
-                                    element
-                                        .annotation
-                                        .terms
-                                        .iter()
-                                        .find_map(|term| {
-                                            let (_, id) = kpack::split_resource(&term.uri)?;
-                                            annot_online::ec_from_text(&id)
-                                        })
-                                        .or_else(|| {
-                                            (element.name != element.id)
-                                                .then(|| element.name.clone())
-                                        })
-                                        .unwrap_or_default()
-                                } else if element.name == element.id {
-                                    annot_online::query_from_id(&element.id)
-                                } else {
-                                    element.name.clone()
-                                },
-                            );
-                            annotation_controls(
-                                ui,
-                                ctx,
-                                details,
-                                &element.annotation,
-                                element.kind,
-                            );
-                            if element.annotation.notes.is_some() {
-                                egui::CollapsingHeader::new("Element notes").show(ui, |ui| {
-                                    notes_controls(ui, ctx, details, "Save element notes");
-                                });
-                            }
-                            if let Some(pack) = pack {
-                                candidate_controls(ui, ctx, element, candidates, pack);
-                            }
-                            search_controls(ui, ctx, details, Some(element), suggestions, pack);
-                        });
+                        self.row_details(ui, ctx, review, element, suggestions, pack);
                     }
                 }
             });
+    }
+
+    /// Undo, import, export, the overview and the tabs. True: another tab was chosen.
+    fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut AppCtx,
+        review: &Review,
+        suggestions: &Suggestions,
+        pack: Option<&'static kpack::Pack>,
+        error: Option<&str>,
+        scope: &egui::Response,
+    ) -> bool {
+        ui
+            .horizontal_wrapped(|ui| {
+                ui.heading("Annotation review");
+                if ui
+                    .add(Button::new("Undo").outline().enabled(ctx.editor_history.0))
+                    .clicked()
+                {
+                    ctx.model_edit = Some(ModelEdit::Undo);
+                    scope.request_focus();
+                }
+                if ui
+                    .add(Button::new("Redo").outline().enabled(ctx.editor_history.1))
+                    .clicked()
+                {
+                    ctx.model_edit = Some(ModelEdit::Redo);
+                    scope.request_focus();
+                }
+                if outline(ui, "Import annotations from SBML…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("SBML", &["xml", "sbml"])
+                        .pick_file()
+                {
+                    let imported = std::fs::read_to_string(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|xml| {
+                            hwacha_sbml_import::annotations::import_annotations(
+                                ctx.antimony(),
+                                &xml,
+                            )
+                        });
+                    match imported {
+                        Ok((text, copied, missing)) => {
+                            ctx.model_edit = Some(ModelEdit::Replace(text));
+                            self.import_summary = Some((copied, missing));
+                        }
+                        Err(error) => ctx.error(error),
+                    }
+                }
+                if outline(ui, "Export annotated SBML…").clicked() {
+                    ctx.export_sbml = true;
+                }
+                ui.end_row();
+                overview(ui, review, suggestions, &ctx.theme().palette.clone());
+                if let Some(error) = error {
+                    ui.end_row();
+                    ui.label(format!("Offline suggestions unavailable: {error}"));
+                }
+                if let Some(pack) = pack {
+                    ui.end_row();
+                    let high: Vec<_> = review
+                        .elements
+                        .iter()
+                        .filter_map(|element| {
+                            let row = suggestions.row(&element.id);
+                            (Status::for_row(element, row) == Status::Suggested(Confidence::High))
+                                .then(|| row.choices.first().map(|choice| (&element.id, *choice)))
+                                .flatten()
+                        })
+                        .collect();
+                    if ui
+                        .add(
+                            Button::new("Accept all high-confidence")
+                                .outline()
+                                .enabled(!high.is_empty()),
+                        )
+                        .clicked()
+                    {
+                        match Review::revise(ctx.antimony(), |review| {
+                            let choices: std::collections::HashMap<_, _> =
+                                high.into_iter().collect();
+                            for element in &mut review.elements {
+                                if let Some(choice) = choices.get(&element.id) {
+                                    choice.accept(pack, &mut element.annotation);
+                                }
+                            }
+                            Ok(true)
+                        }) {
+                            Ok(text) => ctx.model_edit = Some(ModelEdit::Replace(text)),
+                            Err(error) => ctx.error(error),
+                        }
+                        scope.request_focus();
+                    }
+                }
+                ui.end_row();
+                let old = self.tab;
+                for (i, (name, _)) in TABS.iter().enumerate() {
+                    if ui.selectable_value(&mut self.tab, i, *name).clicked() {
+                        scope.request_focus();
+                    }
+                }
+                old != self.tab
+            })
+            .inner
+    }
+
+    /// The keys of the review while it has the focus: 1 to 4 for the tabs, Escape, undo and redo.
+    fn keys(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
+        let (tab, escape, undo, redo) = ui.input_mut(|i| {
+            (
+                [Key::Num1, Key::Num2, Key::Num3, Key::Num4]
+                    .into_iter()
+                    .position(|key| i.consume_key(Modifiers::NONE, key)),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_shortcut(&crate::editor::UNDO)
+                    || i.consume_key(Modifiers::CTRL, Key::Z),
+                i.consume_shortcut(&crate::editor::REDO)
+                    || i.consume_shortcut(&crate::editor::REDO_Y)
+                    || i.consume_key(Modifiers::CTRL, Key::Y),
+            )
+        });
+        if let Some(tab) = tab {
+            self.tab = tab;
+            self.cursor = None;
+        }
+        if escape {
+            self.open = None;
+            self.pinned_chip = None;
+        }
+        if undo {
+            ctx.model_edit = Some(ModelEdit::Undo);
+        }
+        if redo {
+            ctx.model_edit = Some(ModelEdit::Redo);
+        }
+    }
+
+    /// The open element's annotation, its candidates and the search.
+    fn row_details(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut AppCtx,
+        review: &Review,
+        element: &Element,
+        suggestions: &Suggestions,
+        pack: Option<&'static kpack::Pack>,
+    ) {
+        let candidates = suggestions.row(&element.id);
+        ui.indent(("annotation-details", &element.id), |ui| {
+            let details = self.details_for(
+                review,
+                Subject::Element(element.id.clone()),
+                &if element.kind == Kind::Reaction {
+                    element
+                        .annotation
+                        .terms
+                        .iter()
+                        .find_map(|term| {
+                            let (_, id) = kpack::split_resource(&term.uri)?;
+                            annot_online::ec_from_text(&id)
+                        })
+                        .or_else(|| {
+                            (element.name != element.id)
+                                .then(|| element.name.clone())
+                        })
+                        .unwrap_or_default()
+                } else if element.name == element.id {
+                    annot_online::query_from_id(&element.id)
+                } else {
+                    element.name.clone()
+                },
+            );
+            annotation_controls(
+                ui,
+                ctx,
+                details,
+                &element.annotation,
+                element.kind,
+            );
+            if element.annotation.notes.is_some() {
+                egui::CollapsingHeader::new("Element notes").show(ui, |ui| {
+                    notes_controls(ui, ctx, details, "Save element notes");
+                });
+            }
+            if let Some(pack) = pack {
+                candidate_controls(ui, ctx, element, candidates, pack);
+            }
+            search_controls(ui, ctx, details, Some(element), suggestions, pack);
+        });
     }
 
     fn details_for(&mut self, review: &Review, subject: Subject, query: &str) -> &mut Details {

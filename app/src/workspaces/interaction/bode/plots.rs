@@ -524,6 +524,7 @@ mod tests {
                 ..Default::default()
             },
             layout,
+            &hwacha_engine::Ctx::new(Default::default(), |_| {}, Default::default()),
         )
         .unwrap()
     }

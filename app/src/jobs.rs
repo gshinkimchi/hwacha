@@ -71,6 +71,11 @@ pub struct Job<T = Value> {
     started: web_time::Instant,
 }
 
+/// Nobody can take a dropped job's result: its work stops at the next cancel point.
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) { self.cancel() }
+}
+
 impl<T> Job<T> {
     /// Ask the handler to stop; it returns what it has (or an error) soon after.
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed) }

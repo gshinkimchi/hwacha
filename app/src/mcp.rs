@@ -219,7 +219,7 @@ impl Server {
             let svg = bifurcation_svg(a["title"].as_str().unwrap_or(""), parameter, y, yi, branches, special);
             pd_export::svg_to_pixmap(&svg).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         } else if a["kind"] == "interaction" {
-            pd_export::svg_to_pixmap(&interaction_svg(&self.interaction(a)?)).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
+            pd_export::svg_to_pixmap(&interaction_svg(&self.interaction(a, ctx)?)).and_then(|p| p.encode_png().map_err(|e| pd_export::ExportError(e.to_string())))
         } else if a["kind"] == "pathway" {
             let mut m = pd_core::antimony::import(&self.source()?, &pd_core::antimony::ImportOptions { seed: 1 })
                 .map_err(|d| Error::value(d.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))?;
@@ -314,14 +314,14 @@ impl Server {
     }
 
     /// interaction_graph: the signed map at `point`, with `orbit` {start, end, points} if given.
-    fn interaction(&self, a: &Value) -> Result<hwacha_engine::InteractionMap, Error> {
+    fn interaction(&self, a: &Value, ctx: &Ctx) -> Result<hwacha_engine::InteractionMap, Error> {
         let o = &a["orbit"];
         let req = hwacha_engine::InteractionRequest {
             variable_values: values(&a["values"])?,
             point: if a["point"].is_null() { Default::default() } else { serde_json::from_value(a["point"].clone())? },
             orbit: o.is_object().then(|| (o["start"].as_f64().unwrap_or(0.0), o["end"].as_f64().unwrap_or(10.0), o["points"].as_u64().unwrap_or(200) as usize)),
         };
-        hwacha_engine::interaction_map(&self.source()?, &req)
+        hwacha_engine::interaction_map(&self.source()?, &req, ctx.cancel_flag())
     }
 
     fn steady(&self, a: &Value) -> Result<Value, Error> {
@@ -787,7 +787,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
         {source, target, value = J[target][source], scaled, sign, contributingReactions {reaction, sign}, signConstancy} (self-loops have \
         source == target) and feedback loops {species, sign, gainProduct}. Gain products of loops of different lengths are not comparable. \
         No symbolic expressions: the engine gives J numerically.",
-        obj(json!({"values": values_s, "point": point_s, "orbit": orbit_s}), &[]), Box::new(|s, a, _| Ok(serde_json::to_value(s.interaction(a)?)?)));
+        obj(json!({"values": values_s, "point": point_s, "orbit": orbit_s}), &[]), Box::new(|s, a, ctx| Ok(serde_json::to_value(s.interaction(a, ctx)?)?)));
     add("mca", "Metabolic control analysis at steady state: scaled flux and concentration control coefficients and elasticities.",
         obj(json!({"values": values_s}), &[]), Box::new(|s, a, _| {
         let ss = s.steady(a)?;

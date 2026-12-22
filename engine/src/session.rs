@@ -219,6 +219,10 @@ pub struct ModelInfo {
     /// The unit of time the model declares (`unit time_unit = 60 second` gives "min"); None: it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_unit: Option<String>,
+    /// The unit of the species' concentrations ("mM", "nmol/ml"), when the model declares substance and volume and
+    /// Hwacha shows every species as a concentration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentration_unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -248,6 +252,9 @@ pub struct Named { pub name: String, pub value: f64 }
 #[serde(rename_all = "camelCase")]
 pub struct SteadyState {
     pub value: f64,
+    /// What the reader must know: the state was found by simulation, or why the control coefficients are missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub concentrations: Vec<Named>,
     /// (real, imaginary)
     pub eigen_values: Vec<(f64, f64)>,
@@ -275,6 +282,26 @@ fn time_unit(sbml: &str) -> Option<String> {
     let seconds = u.multiplier.unwrap_or(1.0) * 10f64.powi(u.scale.unwrap_or(0));
     let named = [(1e-6, "µs"), (1e-3, "ms"), (1.0, "s"), (60.0, "min"), (3600.0, "h"), (86400.0, "days")];
     Some(named.iter().find(|n| (seconds / n.0 - 1.0).abs() < 1e-9).map_or_else(|| format!("{seconds} s"), |n| n.1.into()))
+}
+
+/// Antimony's `substance` over `volume`, as a short name: moles and items, in litres. Other units give None.
+fn concentration_unit(sbml: &str) -> Option<String> {
+    if !(sbml.contains("\"substance\"") && sbml.contains("\"volume\"")) { return None; }
+    let model = sbml_io::read(sbml).ok()?.document.model?;
+    let one = |id: &str| {
+        let [u] = model.unit_definitions.iter().find(|d| d.id == id)?.units.as_slice() else { return None };
+        (u.exponent.unwrap_or(1.0) == 1.0).then(|| (u.kind.clone(), u.multiplier.unwrap_or(1.0) * 10f64.powi(u.scale.unwrap_or(0))))
+    };
+    let ((substance, n), (volume, v)) = (one("substance")?, one("volume")?);
+    let prefix = |x: f64| [(1.0, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n"), (1e-12, "p"), (1e-15, "f")].iter().find(|p| (x / p.0 - 1.0).abs() < 1e-9).map(|p| p.1);
+    if !matches!(volume.as_str(), "litre" | "liter") { return None; }
+    let per = prefix(v)?;
+    match substance.as_str() {
+        "mole" if per.is_empty() => Some(format!("{}M", prefix(n)?)),
+        "mole" => Some(format!("{}mol/{per}l", prefix(n)?)),
+        "item" if n == 1.0 => Some(format!("items/{per}l")),
+        _ => None,
+    }
 }
 
 /// Variables of <assignmentRule variable="..."> in the model's SBML (tellurium_nitro reads them the same way).
@@ -430,13 +457,15 @@ impl Session {
         };
         let (f, b, p) = (rr.floating_ids(), rr.boundary_ids(), rr.global_parameter_ids());
         let (fl, bd, pa) = (vals(rr, f, true)?, vals(rr, b, true)?, vals(rr, p, false)?);
+        let sbml = rr.get_sbml().unwrap_or_default();
         Ok(ModelInfo {
             floating_species: fl, boundary_species: bd, parameters: pa,
             reactions: rr.reaction_ids(),
             rate_rules: rr.rate_rule_ids(),
             assignment_rules: rr.global_parameter_ids().into_iter().filter(|p| rules.contains(p)).collect(),
             rule_species: rule_species(rr),
-            time_unit: time_unit(&rr.get_sbml().unwrap_or_default()),
+            time_unit: time_unit(&sbml),
+            concentration_unit: concentration_unit(&sbml),
         })
     }
 
@@ -455,19 +484,20 @@ impl Session {
         Ok(TimeCourse { column_names: sel, rows, ..Default::default() })
     }
 
-    fn solve_steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<(&mut RoadRunner, f64), Error> {
+    /// The model at its steady state, |d[S]/dt| there, and the simulated time that led to it (None: the solver alone).
+    fn solve_steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<(&mut RoadRunner, f64, Option<f64>), Error> {
         self.model(source)?;
         self.reset(&p.variable_values, &p.parameter_scan_options)?;
         self.apply(&p.variable_values, &p.parameter_scan_options, true)?;
         let rr = self.model(None)?;
         p.solver.apply(rr)?;
-        let value = rr.steady_state()?;
-        Ok((rr, value))
+        let (value, settled) = find_steady_state(rr)?;
+        Ok((rr, value, settled))
     }
 
     /// Solve a scan point and read the selected species and ODE states at equilibrium.
     pub fn steady_state_selected(&mut self, source: Option<&str>, p: &SteadyStateRequest, selection: &[String]) -> Result<(f64, Vec<Named>), Error> {
-        let (rr, value) = self.solve_steady_state(source, p)?;
+        let (rr, value, _) = self.solve_steady_state(source, p)?;
         let mut available = species(rr);
         available.extend(rule_species(rr));
         available.extend(rr.rate_rule_ids());
@@ -478,20 +508,29 @@ impl Session {
     }
 
     pub fn steady_state(&mut self, source: Option<&str>, p: &SteadyStateRequest) -> Result<SteadyState, Error> {
-        let (rr, value) = self.solve_steady_state(source, p)?;
+        let (rr, value, settled) = self.solve_steady_state(source, p)?;
         let (nf, nr) = (rr.floating_ids().len(), rr.reaction_ids().len());
         let mca = nf > 0 && nr > 0;
         let eigen_values = if nf > 0 { rr.full_eigenvalues()? } else { vec![] };
         let jacobian = if nf > 0 { named(rr.full_jacobian()?) } else { NamedMatrix::default() };
-        let concentration_control = if mca { named(rr.cc_matrix(true)?) } else { NamedMatrix::default() };
-        let flux_control = if mca { named(rr.fcc_matrix(true)?) } else { NamedMatrix::default() };
+        let mut notes = vec![];
+        if let Some(t) = settled {
+            notes.push(format!("The model has events or time in its rates, so no solver applies. This is the state it settled into by t = {t:e}."));
+        }
+        // a singular Jacobian (or events) has no control coefficients: the concentrations still stand
+        let (concentration_control, flux_control) = if !mca { Default::default() } else {
+            match rr.cc_matrix(true).and_then(|c| Ok((named(c), named(rr.fcc_matrix(true)?)))) {
+                Ok(m) => m,
+                Err(e) => { notes.push(format!("No control coefficients. {e}.")); Default::default() }
+            }
+        };
         let elasticities = if mca { named(rr.elasticity_matrix(true)?) } else { NamedMatrix::default() };
         // COPASI lists every species (floating, boundary, rule-defined) in its steady-state table
         let sp = species(rr);
         let mut keys: Vec<(String, String)> = sp.iter().map(|s| (s.clone(), format!("[{s}]"))).collect();
         keys.extend(rule_species(rr).into_iter().filter(|s| !sp.contains(s)).map(|s| (s.clone(), s)));
         let concentrations = keys.into_iter().map(|(name, k)| Ok(Named { name, value: rr.get_value(&k)? })).collect::<Result<_, Error>>()?;
-        Ok(SteadyState { value, concentrations, eigen_values, jacobian, concentration_control, flux_control, elasticities })
+        Ok(SteadyState { value, notes, concentrations, eigen_values, jacobian, concentration_control, flux_control, elasticities })
     }
 
     pub fn bode(&mut self, source: Option<&str>, p: &BodeRequest) -> Result<BodeResult, Error> {
@@ -512,6 +551,48 @@ impl Session {
         Ok(BodeResult { input: b.input, outputs: b.outputs, frequency: b.frequency, hz: b.hz,
                         magnitude: b.magnitude, magnitude_db: b.magnitude_db, phase: b.phase, unstable: b.unstable })
     }
+}
+
+/// The steady state from the initial state: (|d[S]/dt| there, the time it took to settle when only that shows it).
+/// Where the solver finds none, the model is followed in time and the solver starts again from there. A model with events
+/// or time in its rates has no solver: it is steady when its state at t = 1e5 and 1e6 is the same and hardly changes.
+pub(crate) fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>), Error> {
+    if let Ok(value) = rr.steady_state() { return Ok((value, None)); }
+    let (species, rules) = (rr.floating_ids(), rr.rate_rule_ids());
+    let names: Vec<String> = species.iter().chain(rules.iter().filter(|r| !species.contains(r))).cloned().collect();
+    let sel: Vec<String> = selectors(rr, &names).into_iter().chain(selectors(rr, &names.iter().map(|n| format!("{n}'")).collect::<Vec<_>>())).collect();
+    // reset() keeps the parameters that an event changed on the way
+    let rules = assignment_rule_ids(rr);
+    let parameters = rr.global_parameter_ids().into_iter().filter(|p| !rules.contains(p)).map(|p| Ok((rr.get_value(&p)?, p))).collect::<Result<Vec<_>, Error>>()?;
+    let (mut before, mut why) = (vec![], String::new());
+    for end in [1e2, 1e3, 1e4, 1e5, 1e6] {
+        for (v, p) in &parameters { rr.set_value(p, *v)?; }
+        rr.reset()?;
+        (rr.start, rr.end, rr.points, rr.times) = (0.0, end, 2, None);
+        if let Err(e) = rr.simulate() {
+            if why.is_empty() { why = format!("the simulation stopped before t = {end:e}: {e}"); }
+            break;
+        }
+        let state = sel.iter().map(|s| rr.get_value(s)).collect::<Result<Vec<f64>, _>>()?;
+        let (x, rate) = state.split_at(names.len());
+        let top = x.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+        let scale = |i: usize| x[i].abs() + 1e-9 * top;
+        let near = |y: &[f64], tol: f64| y.len() == x.len() && x.iter().zip(y).enumerate().all(|(i, (a, b))| (a - b).abs() <= tol * scale(i));
+        // a singular Jacobian has a continuum of steady states: only the one that the model runs into is the answer
+        if let Ok(value) = rr.steady_state() {
+            let y = sel[..names.len()].iter().map(|s| rr.get_value(s)).collect::<Result<Vec<f64>, _>>()?;
+            if near(&y, 1e-3) { return Ok((value, None)); }
+        }
+        let same = near(&before, 1e-6);
+        let drift = |i: usize| rate[i].abs() * end / scale(i).max(f64::MIN_POSITIVE);
+        let Some(i) = (0..x.len()).max_by(|a, b| drift(*a).total_cmp(&drift(*b))) else { break };
+        if end == 1e6 && same && drift(i) <= 1e-6 {
+            return Ok((rate[..species.len()].iter().map(|r| r * r).sum::<f64>().sqrt(), Some(end)));
+        }
+        why = format!("at t = {end:e}, {} still changes by {:.3e} per unit of time", names[i], rate[i]);
+        before = x.to_vec();
+    }
+    Err(Error::runtime(format!("No steady state found: {why}. The model may not have one.")))
 }
 
 fn time_first(names: &[String]) -> Vec<String> {

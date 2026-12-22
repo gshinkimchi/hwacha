@@ -806,9 +806,16 @@ impl State {
         }
     }
 
+    /// Drop the current run. Its thread keeps the old session until it ends, so what comes next gets a new one.
+    fn abandon_run(&mut self) {
+        let Some(r) = self.run.take() else { return };
+        r.job.cancel();
+        self.runner.session = Default::default();
+    }
+
     fn discard_run(&mut self) {
         crate::bridge_actions::run_stopped(self);
-        if let Some(r) = self.run.take() { r.job.cancel(); }
+        self.abandon_run();
         self.load_job = None;
         self.load_due = None;
         self.run_after_load = None;
@@ -922,7 +929,7 @@ impl State {
                 match &self.run {
                     // the ODE integrator and the steady-state solver have no cancel point: abandon, discard the result
                     Some(r) if matches!(r.task, Task::Steady | Task::TimeCourse) => {
-                        self.run = None;
+                        self.abandon_run();
                         Toast::new("Run abandoned").tone(BadgeTone::Ok)
                             .description("A deterministic run cannot be interrupted; it finishes in the background and its result is discarded.").show(&self.runner.egui);
                     }
@@ -1672,6 +1679,41 @@ mod tests {
             assert_eq!(client.join().unwrap(), Err("No project is open.".into()));
         });
         drop(held_session);
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stopped deterministic run ends in the background and holds its session until then: the next run must not wait for it.
+    #[test]
+    fn a_stopped_run_does_not_block_the_next() {
+        use super::{HwachaApp, Task};
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("hwacha-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, app: &mut Option<HwachaApp>| {
+                app.get_or_insert_with(|| HwachaApp::new(ui.ctx().clone(), Some(dir.join("data")))).show(ui);
+            },
+            None,
+        );
+        let settle = |h: &mut egui_kittest::Harness<'_, Option<HwachaApp>>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h.state_mut().as_mut().unwrap().is_busy() {
+                assert!(Instant::now() < deadline, "still busy");
+                h.step();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        settle(&mut h);
+        let session = h.state().as_ref().unwrap().st.runner.session.clone();
+        let long_run = session.lock().unwrap();
+        let app = h.state_mut().as_mut().unwrap();
+        app.run_task(Task::TimeCourse);
+        app.stop();
+        app.run_task(Task::TimeCourse);
+        settle(&mut h);
+        assert!(!h.state().as_ref().unwrap().plotted().is_empty());
+        drop(long_run);
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }

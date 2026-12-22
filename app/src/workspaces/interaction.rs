@@ -93,7 +93,6 @@ impl Workspace for Interaction {
         }
     }
     fn running(&mut self) -> bool { self.map.job.is_some() || self.bode.running() }
-    // the engine call has no cancel: its result is dropped when it ends
     fn stop(&mut self) { self.map.job = None; self.bode.bridge_stop(); }
     fn name(&self) -> &'static str { "analyze" }
     fn tab_label(&self) -> &str { "Analyze" }
@@ -188,7 +187,7 @@ impl MapPanel {
         let src = ctx.antimony().to_string();
         self.src = src.clone();
         self.error = None;
-        self.job = Some(ctx.runner.spawn(move |_| hwacha_engine::interaction_map(&src, &req)));
+        self.job = Some(ctx.runner.spawn(move |c| hwacha_engine::interaction_map(&src, &req, c.cancel_flag())));
     }
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &mut AppCtx) {
         self.poll();

@@ -347,3 +347,40 @@ fn time_unit_is_the_declared_one() {
     assert_eq!(unit("unit time_unit = 90 second;").as_deref(), Some("90 s"));
     assert_eq!(unit("unit substance = 1e-9 mole;"), None);
 }
+
+#[test]
+fn steady_state_after_events_and_far_from_the_start() {
+    let example = |f: &str| std::fs::read_to_string(format!("{}/../app/assets/examples/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let steady = |src: &str| Session::new().steady_state(Some(src), &Default::default());
+    // Newton fails from the initial state; the model settles by t = 1000
+    let big = steady(&example("example-big-model.ant")).unwrap();
+    assert!(big.value < 1e-9 && big.notes == ["No control coefficients. MCA: singular Jacobian."], "{} {:?}", big.value, big.notes);
+    assert!((big.concentrations.iter().find(|c| c.name == "S45").unwrap().value - 97.931199).abs() < 1e-4);
+    // events at t = 40 and 80, then S1* = v1/k3 and P* from d[S1]/dt = 0
+    let tau = steady(&example("tau-doyle-integral-controller.txt")).unwrap();
+    let s1 = 0.3 / 0.23;
+    let p = 0.1 * 20.0 / ((0.3 + 0.23) * s1) - 1.0;
+    for (name, want) in [("S1", s1), ("P", p)] {
+        let got = tau.concentrations.iter().find(|c| c.name == name).unwrap().value;
+        assert!((got - want).abs() < 1e-6, "{name}: {got} {want}");
+    }
+    assert!(tau.notes[0].contains("settled into by t = 1e6") && tau.flux_control.rows.is_empty() && tau.eigen_values.iter().all(|e| e.0 < 0.0));
+    // each try starts from the model's own parameters: k doubles once
+    let once = steady("-> S; k; S -> ; S; k = 1; S = 0; at time > 5: k = 2*k").unwrap();
+    assert!((once.concentrations[0].value - 2.0).abs() < 1e-6, "{:?}", once.concentrations);
+    // S31 is only made: no steady state, and the message names it
+    let e = steady(&example("BIOMD0000000833.ant")).unwrap_err().message;
+    assert!(e.contains("No steady state") && e.contains("S31"), "{e}");
+    for never in ["-> S; 1 + sin(time)\nS -> ; S\nS = 0", "-> S; 1\nS = 0; at time > 5: S = 0"] {
+        assert!(steady(never).unwrap_err().message.contains("No steady state"), "{never}");
+    }
+}
+
+#[test]
+fn concentration_unit_is_the_declared_one() {
+    let unit = |line: &str| Session::new().load_model(Some(&format!("{line}\nS1 -> S2; k*S1\nk = 0.1; S1 = 10; S2 = 0\n"))).unwrap().concentration_unit;
+    assert_eq!(unit("unit substance = 1e-3 mole;"), None);
+    assert_eq!(unit("unit substance = 1e-3 mole; unit volume = litre;").as_deref(), Some("mM"));
+    assert_eq!(unit("unit substance = 1e-9 mole; unit volume = 1e-3 litre;").as_deref(), Some("nmol/ml"));
+    assert_eq!(unit("unit substance = item; unit volume = 1e-3 litre;").as_deref(), Some("items/ml"));
+}

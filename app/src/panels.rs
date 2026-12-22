@@ -820,6 +820,15 @@ impl State {
         match self.info.as_ref().and_then(|i| i.time_unit.as_deref()) { Some(u) if x == "time" => format!("time ({u})"), _ => x }
     }
 
+    /// The value axis: a concentration with the model's unit when every curve is a species, `name` otherwise.
+    fn y_label(&self, name: &str) -> String {
+        let (Some(i), Some(t)) = (&self.info, self.outcome.as_ref().and_then(Outcome::table)) else { return name.into() };
+        let Some(unit) = &i.concentration_unit else { return name.into() };
+        let species = |c: &str| i.floating_species.iter().chain(&i.boundary_species).any(|s| s.0 == c) || i.rule_species.iter().any(|s| s == c);
+        let all = t.columns.iter().skip(1).all(|c| species(c.rsplit_once(" [").map_or(c.as_str(), |(v, _)| v)));
+        if all { format!("{} ({unit})", name.replace("value", "concentration")) } else { name.into() }
+    }
+
     /// (x name, series) of the current outcome, as the Plotting tab draws it.
     pub(crate) fn series(&self) -> (String, Vec<Series>) {
         let Some(t) = self.outcome.as_ref().and_then(Outcome::table) else { return (String::new(), vec![]) };
@@ -918,7 +927,7 @@ impl State {
         self.plot_options(ui, "results_plot", &series, scan);
         let y = if kind.starts_with("Steady") { "steady-state value" } else { "value" };
         let top = ui.cursor().min;
-        plot_styled(ui, "results_plot", &self.x_label(x), y, &series, self.project.as_ref());
+        plot_styled(ui, "results_plot", &self.x_label(x), &self.y_label(y), &series, self.project.as_ref());
         // the whole widget, axes and their labels included (response.rect is only the data area)
         self.record_plot_rect(egui::Rect::from_min_max(top, ui.min_rect().max));
     }
@@ -1097,6 +1106,7 @@ impl State {
             ui.label(RichText::new(format!("Residual: {:.3e}", ss.value)).monospace().color(if bad { pal.warning } else { pal.text_muted }))
                 .on_hover_text("Size of the remaining rates of change at the point found. Near 0: a true steady state. Large: do not trust these tables.");
         });
+        for n in &ss.notes { ui.label(RichText::new(n).color(pal.warning)); }
         let d = self.decimals;
         // a concentration of 4e-7 or a slow eigenvalue must not read as 0; in the matrices such values are rounding noise
         let f = |title: &str, v: f64| {

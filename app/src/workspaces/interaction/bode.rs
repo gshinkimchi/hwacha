@@ -377,7 +377,7 @@ impl BodePanel {
 
     fn start(&mut self, ctx: &AppCtx, source: String, layout: Layout, inputs: Vec<String>, request: BodeRequest) {
         self.error = None;
-        self.job = Some(ctx.runner.spawn(move |_| compute(&source, inputs, request, layout)));
+        self.job = Some(ctx.runner.spawn(move |c| compute(&source, inputs, request, layout, c)));
     }
 
     pub(super) fn output(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
@@ -543,6 +543,7 @@ fn compute(
     inputs: Vec<String>,
     mut request: BodeRequest,
     layout: Layout,
+    ctx: &hwacha_engine::Ctx,
 ) -> Result<Figure, Error> {
     if inputs.is_empty() {
         return Err(Error::value("Choose at least one input."));
@@ -554,6 +555,9 @@ fn compute(
         inputs
             .iter()
             .map(|name| {
+                if ctx.cancelled() {
+                    return Err(Error::runtime("Stopped."));
+                }
                 request.input.clone_from(name);
                 session.bode(Some(source), request)
             })
