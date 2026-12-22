@@ -404,3 +404,25 @@ fn claude_args_hwacha_tools() {
         assert!(a.contains(&"--strict-mcp-config".to_string()));
     }
 }
+
+/// A redirect is an error: the key and the model stay with the host the user gave.
+#[test]
+fn no_redirect_and_no_key_in_errors() {
+    for (provider, header) in [("anthropic-key", "x-api-key"), ("openai-key", "authorization")] {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let status: &'static str = Box::leak(format!("307 Temporary Redirect\r\nlocation: http://{}/v1", other.local_addr().unwrap()).into_boxed_str());
+        let (url, rx) = serve(status, vec![]);
+        let (c, _, _) = ctx();
+        let e = chat(&c, &json!({"provider": provider, "apiKey": "secret-key", "baseUrl": url, "messages": user("hi")})).unwrap_err();
+        assert!(e.message.contains("307"), "{e}");
+        assert!(rx.recv().unwrap().to_lowercase().contains(header));
+        assert!(other.accept().is_err(), "{provider}: the request followed the redirect");
+        // the provider's own message is shown, whichever shape it has, without the key
+        let (url, _rx) = serve("401 Unauthorized", vec![(r#"{"error":"bad key secret-key"}"#, 0)]);
+        let e = chat(&c, &json!({"provider": provider, "apiKey": "secret-key", "baseUrl": url, "messages": user("hi")})).unwrap_err();
+        assert!(e.message.ends_with("error 401: bad key [API key]"), "{e}");
+    }
+    assert!(openai_text(&json!({"error": "model not found"})).is_err());
+    assert!(claude_args("- a list", "", None, None, false, Path::new("/"))[1].starts_with(' '));
+}

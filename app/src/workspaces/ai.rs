@@ -163,6 +163,9 @@ impl Assistant {
         let Some(r) = job.take() else { return };
         self.chat = None;
         msg.phase = None;
+        // a CLI session goes on only from a turn it answered: after another provider's, a stopped or a failed one,
+        // the next message carries the whole chat instead
+        let session = self.session.take();
         match r {
             Ok(v) => {
                 msg.text = v["text"].as_str().unwrap_or(&msg.text).to_string();
@@ -172,9 +175,10 @@ impl Assistant {
                     show_diff: false, state: None, diff: None,
                 }).collect();
                 if let Some(s) = v["session"].as_str() {
-                    let mut loaded = self.session.as_ref().filter(|(p, ..)| *p == self.provider).map(|s| s.2.clone()).unwrap_or_default();
+                    let provider = v["provider"].as_str().unwrap_or(&self.provider).to_string();
+                    let mut loaded = session.filter(|(p, ..)| *p == provider).map(|s| s.2).unwrap_or_default();
                     loaded.extend(v["skills"]["auto"].as_array().into_iter().flatten().filter_map(|a| a[0].as_str().map(String::from)));
-                    self.session = Some((self.provider.clone(), s.into(), loaded));
+                    self.session = Some((provider, s.into(), loaded));
                 }
             }
             Err(e) => msg.error = Some(e),
@@ -230,7 +234,11 @@ impl Assistant {
     fn send(&mut self, ctx: &AppCtx) {
         let text = self.input.trim().to_string();
         if text.is_empty() || self.chat.is_some() || self.blocked().is_some() { return; }
-        if !self.consented.contains(&self.provider) { self.asking_consent = true; return; }
+        if !self.consented.contains(&self.provider) {
+            // the open options card would hide the question
+            (self.asking_consent, self.options_open) = (true, false);
+            return;
+        }
         self.asking_consent = false;
         (self.options_open, self.transcript_open) = (false, true);
         self.input.clear();

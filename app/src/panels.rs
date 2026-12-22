@@ -32,7 +32,7 @@ fn num_field(ui: &mut egui::Ui, fields: &mut HashMap<String, NumField>, key: &st
         if r.lost_focus() {
             let old = num(*value);
             let t = f.text.trim();
-            let parsed: Result<f64, String> = t.parse::<f64>().map_err(|_| format!("Not a number (digits only, e.g. 1000 or 1e3); kept {old}"))
+            let parsed: Result<f64, String> = t.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("Not a number (digits only, e.g. 1000 or 1e3); kept {old}"))
                 .and_then(|v| if int && v.fract() != 0.0 { Err(format!("Must be a whole number; kept {old}")) } else { Ok(v) })
                 .and_then(|v| check(v).map(|_| v).map_err(|e| format!("{e}; kept {old}")));
             match parsed {
@@ -707,7 +707,7 @@ impl State {
         let pal = Theme::current(ui.ctx()).palette;
         let (mut rerun, mut reload, mut hide) = (false, false, false);
         let scanned = match &self.outcome { Some(Outcome::Scan { .. }) if self.task != Task::Stochastic => self.project.as_ref().map(|p| p.scan.parameter.clone()), _ => None };
-        let addable: Vec<(String, String, f64)> = self.info.as_ref().map(sim::settable).unwrap_or_default().into_iter()
+        let addable: Vec<(String, String, f64)> = self.info.as_ref().map(sim::slidable).unwrap_or_default().into_iter()
             .filter(|(n, _, _)| !self.project.as_ref().unwrap().sliders.iter().any(|s| &s.name == n)).collect();
         let ok = !matches!(self.status, ModelStatus::Error(_));
         let Some(p) = &mut self.project else { return };

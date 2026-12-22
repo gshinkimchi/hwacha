@@ -33,8 +33,9 @@ impl Editor {
             self.last_typed = 0.0;
         }
     }
-    pub fn undo(&mut self) -> bool { step(&mut self.undo, &mut self.redo, &mut self.text) }
-    pub fn redo(&mut self) -> bool { step(&mut self.redo, &mut self.undo, &mut self.text) }
+    // typing after a step starts an undo step of its own, however soon it comes
+    pub fn undo(&mut self) -> bool { self.last_typed = 0.0; step(&mut self.undo, &mut self.redo, &mut self.text) }
+    pub fn redo(&mut self) -> bool { self.last_typed = 0.0; step(&mut self.redo, &mut self.undo, &mut self.text) }
 
     pub fn history(&self) -> (bool, bool) { (!self.undo.is_empty(), !self.redo.is_empty()) }
 

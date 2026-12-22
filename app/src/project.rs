@@ -28,9 +28,22 @@ impl Default for ScanSettings {
     fn default() -> Self { ScanSettings { steady: false, parameter: String::new(), min: 0.1, max: 1.0, count: 5, log: false, use_list: false, list: String::new() } }
 }
 
+/// A number JSON may hold as null: serde_json writes NaN and the infinities so (`ln(0)`, `0/0` in a result). Reads back as NaN.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Num(Option<f64>);
+impl Num { pub(crate) fn get(self) -> f64 { self.0.unwrap_or(f64::NAN) } }
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> { Num::deserialize(d).map(Num::get) }
+
 /// A slider: `name` is the engine setValue name (parameter id or `init([S])`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct SliderState { pub name: String, pub label: String, pub value: f64, pub min: f64, pub max: f64, pub model_value: f64 }
+pub struct SliderState {
+    pub name: String, pub label: String,
+    #[serde(deserialize_with = "nullable")] pub value: f64,
+    #[serde(deserialize_with = "nullable")] pub min: f64,
+    #[serde(deserialize_with = "nullable")] pub max: f64,
+    #[serde(deserialize_with = "nullable")] pub model_value: f64,
+}
 
 /// One measured data file over the plot: its name, `parse_data` output (null = missing), whether it is drawn, and its
 /// marker (index into `workspaces::MARKERS`) and marker size (radius, points).
@@ -243,14 +256,28 @@ impl Store {
     pub fn list(&self) -> Vec<Listed> {
         let mut v: Vec<Listed> = std::fs::read_dir(self.dir()).into_iter().flatten().flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| self.load(e.path().file_stem()?.to_str()?).ok())
-            .map(|p| Listed { id: p.id, name: p.name, created: p.created, updated: p.updated }).collect();
+            .filter_map(|e| {
+                let id = e.path().file_stem()?.to_str()?.to_string();
+                Some(match self.load(&id) {
+                    Ok(p) => Listed { id, name: p.name, created: p.created, updated: p.updated },
+                    // listed, not hidden: opening it says what is wrong, and it can be deleted
+                    Err(_) => {
+                        let t = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                        Listed { name: format!("Damaged project file {id}.json"), id, created: t, updated: t }
+                    }
+                })
+            }).collect();
         v.sort_by(|a, b| b.updated.cmp(&a.updated));
         v
     }
     pub fn load(&self, id: &str) -> Result<Project, String> {
+        // an id is a file name, never a path out of the projects folder (it can come from an MCP client)
+        if id.contains(['/', '\\']) { return Err(format!("{id:?} is not a project id")); }
         let b = std::fs::read(self.path(id)).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&b).map_err(|e| e.to_string())
+        let mut p: Project = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", self.path(id).display()))?;
+        // the file name is the id: a copied file must not open, save over or delete the original
+        p.id = id.into();
+        Ok(p)
     }
     pub fn save(&self, p: &Project) -> Result<(), String> {
         let b = serde_json::to_vec(p).map_err(|e| e.to_string())?;
@@ -296,9 +323,11 @@ impl Example {
     pub fn model(&self) -> Result<String, String> {
         let Some(p) = &self.path else { return Ok(self.text.into()) };
         let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if p.extension().is_some_and(|e| e == "xml" || e == "sbml") { hwacha_sbml_import::sbml_to_antimony(&text).map(|i| i.antimony) } else { Ok(text) }
+        if is_sbml(p) { hwacha_sbml_import::sbml_to_antimony(&text).map(|i| i.antimony) } else { Ok(text) }
     }
 }
+/// Whether the extension says SBML (`.xml`, `.sbml`), in any case.
+pub(crate) fn is_sbml(p: &Path) -> bool { p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml") || e.eq_ignore_ascii_case("sbml")) }
 const USER_EXT: [&str; 5] = ["ant", "antimony", "txt", "xml", "sbml"];
 
 macro_rules! ex { ($f:literal) => { ($f, include_str!(concat!("../assets/examples/", $f))) } }
@@ -330,7 +359,7 @@ const PRESETS: &[(&str, f64, f64, usize, Option<&str>)] = &[
 
 /// "jana-wolf-glycolytic-model.txt" -> "Jana Wolf Glycolytic Model" (React `formatName`).
 pub fn format_name(file: &str) -> String {
-    let stem = file.split('.').next().unwrap_or(file);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     stem.split('-').map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default() })
         .collect::<Vec<String>>().join(" ")
 }

@@ -232,7 +232,7 @@ impl HwachaApp {
         #[cfg(feature = "assistant")]
         { st.assistant.chats_dir = Some(st.store.chats_dir()); st.assistant.chat_height = st.settings.chat_height; }
         // Open the last project; on the very first launch create the starter project (§3).
-        let last = st.settings.last_project.clone().and_then(|id| st.store.load(&id).ok());
+        let last = st.settings.last_project.clone().and_then(|id| st.store.load(&id).map_err(|e| st.error("The last project could not be opened", e)).ok());
         match last {
             Some(p) => st.open(p),
             None if st.store.list().is_empty() => match st.store.create("Starter Project", project::STARTER) {
@@ -507,7 +507,7 @@ impl State {
     pub(crate) fn refresh_projects(&mut self) { self.projects = self.store.list(); }
 
     pub(crate) fn open(&mut self, mut p: Project) {
-        self.save_now();
+        if !self.save_now() { return; } // the error is on screen; opening would drop the unsaved edits
         crate::bridge_actions::project_changing(self);
         // a project from before data sets: its one data file becomes the first
         if let Some((file, data)) = p.data.take() { p.datasets.insert(0, project::Dataset { file, data, ..Default::default() }); }
@@ -610,7 +610,7 @@ impl State {
         // Refresh the sliders the project already has. New controls are added from the selector.
         let set = sim::settable(&info);
         let mut sliders = vec![];
-        for (name, label, v) in &set {
+        for (name, label, v) in &sim::slidable(&info) {
             let Some(old) = p.sliders.iter().find(|s| &s.name == name) else { continue };
             let (lo, hi) = range_for(*v);
             sliders.push(match old {
@@ -772,6 +772,8 @@ impl State {
         self.rerun = None;
         self.progress = None;
         self.run_error = None;
+        // a change offered for, or a new name typed for, what was open must not land on what opens next
+        (self.proposal, self.renaming) = (None, None);
     }
 
     fn take_focus_tab(&mut self) -> Option<Tab> { self.focus_tab.take() }
@@ -782,11 +784,11 @@ impl State {
         if stop { self.push(Action::Stop); }
         if new { self.push(Action::NewProject); }
         if open { self.push(Action::Import); }
-        if save { self.push(Action::ExportAnt); }
+        if save && self.project.is_some() { self.push(Action::ExportAnt); }
         // A file dropped on the window opens as Import File does.
         for f in ui.input(|i| i.raw.dropped_files.clone()) {
             let path = f.path();
-            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| MODEL_EXT.contains(&e)) { self.import_path(path); }
+            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| MODEL_EXT.contains(&e.to_ascii_lowercase().as_str())) { self.import_path(path); }
             else { self.error("Failed to import file", format!("{} is not a model file (.ant, .txt, .xml, .sbml)", path.display())); }
         }
     }
@@ -835,7 +837,7 @@ impl State {
                     };
                     let mut buf = image::RgbaImage::new(w as u32, h as u32);
                     for y in 0..h { for x in 0..w { buf.put_pixel(x as u32, y as u32, image::Rgba(img.pixels[(y0 + y) * img.size[0] + x0 + x].to_array())); } }
-                    if let Err(e) = buf.save(&path) {
+                    if let Err(e) = buf.save_with_format(&path, image::ImageFormat::Png) {
                         Toast::new("Plot not saved").tone(BadgeTone::Danger).description(e.to_string()).persistent().show(&ctx);
                     }
                     ctx.request_repaint();
@@ -920,6 +922,8 @@ impl State {
                     self.fields.clear();
                 }
                 self.discard_run();
+                // another model's results must not stay beside the restored ones (#26)
+                if self.editor.text != h.model { (self.outcome, self.steady, self.stochastic) = (None, None, None); }
                 self.editor.replace(h.model);
                 self.model_changed(0.0);
                 self.continuation = continuation;
@@ -998,10 +1002,9 @@ impl State {
 
     pub(crate) fn import_path(&mut self, path: &std::path::Path) {
         let text = match std::fs::read_to_string(path) { Ok(t) => t, Err(e) => return self.error("Failed to import file", e.to_string()) };
-        let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("Imported");
-        let name = file.split('.').next().unwrap_or(file).to_string();
-        let sbml = path.extension().is_some_and(|e| e == "xml" || e == "sbml");
-        self.import_text(&name, text, sbml, true);
+        let name = path.file_stem().and_then(|f| f.to_str()).unwrap_or("Imported");
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string(); // a byte order mark (Windows Notepad)
+        self.import_text(name, text, project::is_sbml(path), true);
     }
 
     /// A new project from model text; SBML is converted to Antimony first (SPEC §5.2: on failure the text is used as it is).
@@ -1457,7 +1460,7 @@ fn fingerprint(p: &mut Project) -> Vec<u8> {
 
 /// The slider track: 1/10 to 10x the model value, 0..1 when the value is 0 (§9).
 pub(crate) fn range_for(v: f64) -> (f64, f64) {
-    if v == 0.0 { (0.0, 1.0) } else if v > 0.0 { (v / 10.0, v * 10.0) } else { (v * 10.0, v / 10.0) }
+    if v == 0.0 || !v.is_finite() { (0.0, 1.0) } else if v > 0.0 { (v / 10.0, v * 10.0) } else { (v * 10.0, v / 10.0) }
 }
 
 pub(crate) fn save_file(st: &State, kind: &str, ext: &[&str], name: &str, body: impl FnOnce() -> Result<Vec<u8>, String>) {

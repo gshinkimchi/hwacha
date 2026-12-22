@@ -48,7 +48,9 @@ impl BioModels {
         let busy = self.download.is_some();
         let r = ui.add(TextInput::new(&mut self.bar).hint("Search BioModels").desired_width(220.0).id_salt("bm-bar"));
         if busy { ui.add(Spinner::new().size(14.0)); }
-        if r.has_focus() && biomodels::cached().is_none() && self.index.is_none() {
+        if r.has_focus() && biomodels::cached().is_none() && self.index.is_none()
+            // after a failure (no network) wait for the user, or a focused box downloads again every frame
+            && (self.error.is_none() || r.gained_focus() || r.changed()) {
             self.error = None;
             self.index = Some(runner.spawn(|_| biomodels::index().map(|_| ()).map_err(Error::runtime)));
         }

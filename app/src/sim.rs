@@ -1,11 +1,40 @@
 //! Requests, results and the pure logic around them (scan grid, CSV, variable lists).
 use hwacha_engine::serde_json::json;
-use hwacha_engine::{Ctx, Error, ModelInfo, ScanOptions, Session, SteadyState, SteadyStateRequest, TimeCourseRequest};
+use crate::project::Num;
+use hwacha_engine::{Ctx, Error, ModelInfo, NamedMatrix, ScanOptions, Session, SteadyState, SteadyStateRequest, TimeCourseRequest};
 use serde::{Deserialize, Serialize};
 
 /// A table of numbers; column 0 is the default x axis.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Table { pub columns: Vec<String>, pub rows: Vec<Vec<f64>> }
+pub struct Table { pub columns: Vec<String>, #[serde(deserialize_with = "rows")] pub rows: Vec<Vec<f64>> }
+
+fn numbers(row: Vec<Num>) -> Vec<f64> { row.into_iter().map(Num::get).collect() }
+fn rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::Error> {
+    Ok(Vec::<Vec<Num>>::deserialize(d)?.into_iter().map(numbers).collect())
+}
+
+/// A saved steady state whose undefined numbers (a control coefficient at zero flux) are null in the file.
+fn steady<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SteadyState, D::Error> {
+    #[derive(Deserialize)]
+    struct Named { name: String, value: Num }
+    #[derive(Deserialize)]
+    struct Matrix { rows: Vec<String>, columns: Vec<String>, values: Vec<Vec<Num>> }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Saved {
+        value: Num, concentrations: Vec<Named>, eigen_values: Vec<(Num, Num)>, jacobian: Matrix,
+        concentration_control: Matrix, flux_control: Matrix, elasticities: Matrix,
+    }
+    let s = Saved::deserialize(d)?;
+    let matrix = |m: Matrix| NamedMatrix { rows: m.rows, columns: m.columns, values: m.values.into_iter().map(numbers).collect() };
+    Ok(SteadyState {
+        value: s.value.get(),
+        concentrations: s.concentrations.into_iter().map(|c| hwacha_engine::Named { name: c.name, value: c.value.get() }).collect(),
+        eigen_values: s.eigen_values.into_iter().map(|(re, im)| (re.get(), im.get())).collect(),
+        jacobian: matrix(s.jacobian), concentration_control: matrix(s.concentration_control),
+        flux_control: matrix(s.flux_control), elasticities: matrix(s.elasticities),
+    })
+}
 
 impl Table {
     pub fn column(&self, i: usize) -> impl Iterator<Item = f64> + '_ { self.rows.iter().map(move |r| r.get(i).copied().unwrap_or(f64::NAN)) }
@@ -16,7 +45,7 @@ pub enum Outcome {
     TimeCourse(Table),
     /// time course scan: columns `time`, then `S1 [k1=0.1]` ...; steady scan: column 0 is the parameter
     Scan { steady: bool, table: Table, #[serde(default)] per_value: usize },
-    Steady(SteadyState),
+    Steady(#[serde(deserialize_with = "steady")] SteadyState),
 }
 
 impl Outcome {
@@ -64,6 +93,9 @@ pub fn settable(m: &ModelInfo) -> Vec<(String, String, f64)> {
     v
 }
 
+/// The [`settable`] values a slider can start from: not one that is NaN or infinite in the model.
+pub fn slidable(m: &ModelInfo) -> Vec<(String, String, f64)> { settable(m).into_iter().filter(|(_, _, v)| v.is_finite()).collect() }
+
 /// The scan points: `count` values from `min` to `max`, linear or log spaced; or an explicit list.
 pub fn scan_values(min: f64, max: f64, count: usize, log: bool) -> Result<Vec<f64>, String> {
     if !(min < max) { return Err(format!("Min must be below Max ({max})")); }
@@ -75,7 +107,7 @@ pub fn scan_values(min: f64, max: f64, count: usize, log: bool) -> Result<Vec<f6
 
 pub fn parse_list(s: &str) -> Result<Vec<f64>, String> {
     let v: Result<Vec<f64>, _> = s.split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(str::parse).collect();
-    match v { Ok(v) if !v.is_empty() => Ok(v), _ => Err("Numbers separated by spaces, e.g. 0.1 0.5 1".into()) }
+    match v { Ok(v) if !v.is_empty() && v.iter().all(|x| x.is_finite()) => Ok(v), _ => Err("Numbers separated by spaces, e.g. 0.1 0.5 1".into()) }
 }
 
 /// CSV with a header row; names with commas or quotes are quoted.

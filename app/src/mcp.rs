@@ -135,7 +135,7 @@ impl Server {
             send(&json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": n, "message": msg}}));
         }, cancel);
         let args = if p["arguments"].is_object() { p["arguments"].clone() } else { json!({}) };
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (tool.run)(self, &args, &ctx)))
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { check(&tool.schema, &args, "")?; (tool.run)(self, &args, &ctx) }))
             .unwrap_or_else(|_| Err(Error::runtime("The tool panicked.")))
             .and_then(|mut v| {
                 // an image result: sent as an MCP image block, not as text
@@ -386,6 +386,49 @@ impl Server {
         let f = fits.get(i).ok_or_else(|| Error::new("LookupError", format!("No fit {i} in this session.")))?;
         Ok(json!({"fit_id": i, "problem": f["problem"], "result": f["result"], "wallSec": f["wallSec"]}))
     }
+}
+
+/// The arguments against the tool's own schema: a misspelt name or a number sent as text is an error, not a run with
+/// the default in its place. A null is an argument left out.
+fn check(schema: &Value, v: &Value, at: &str) -> Result<(), Error> {
+    let err = |what: String| Err(Error::value(format!("{} {what}.", if at.is_empty() { "arguments" } else { at })));
+    let sub = |k: &str| if at.is_empty() { k.to_string() } else { format!("{at}.{k}") };
+    if let Some(allowed) = schema["enum"].as_array().filter(|a| !a.contains(v)) {
+        return err(format!("must be one of {}", allowed.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    match schema["type"].as_str().unwrap_or_default() {
+        "string" if !v.is_string() => return err("must be text".into()),
+        "boolean" if !v.is_boolean() => return err("must be true or false".into()),
+        "number" if !v.is_number() => return err("must be a number".into()),
+        "integer" if !v.is_u64() => return err("must be a whole number, 0 or more".into()),
+        "array" => {
+            let Some(a) = v.as_array() else { return err("must be an array".into()) };
+            for (i, x) in a.iter().enumerate().filter(|(_, x)| !x.is_null()) { check(&schema["items"], x, &format!("{at}[{i}]"))?; }
+        }
+        "object" => {
+            let Some(o) = v.as_object() else { return err("must be an object".into()) };
+            for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if o.get(k).is_none_or(Value::is_null) { return Err(Error::value(format!("{} is required.", sub(k)))); }
+            }
+            let (props, extra) = (&schema["properties"], &schema["additionalProperties"]);
+            for (k, x) in o {
+                match props.get(k) {
+                    Some(p) => if !x.is_null() { check(p, x, &sub(k))?; },
+                    None if extra == false => {
+                        let names: Vec<&str> = props.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+                        return Err(Error::value(format!("Unknown argument '{}'; use {}.", sub(k), if names.is_empty() { "none".into() } else { names.join(", ") })));
+                    }
+                    None if extra.is_object() => check(extra, x, &sub(k))?,
+                    None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let n = v.as_f64();
+    if let (Some(n), Some(min)) = (n, schema["minimum"].as_f64()) && n < min { return err(format!("must be {min} or more")); }
+    if let (Some(n), Some(max)) = (n, schema["maximum"].as_f64()) && n > max { return err(format!("must be {max} or less")); }
+    Ok(())
 }
 
 fn strings(v: &Value) -> Option<Vec<String>> {
@@ -719,7 +762,7 @@ fn tools(reg: &Registry) -> Vec<Tool> {
     let point_s = json!({"description": "Where J is evaluated: \"steady_state\" (default), \"initial\", or {\"time\": t} (a time course from the initial state to t).",
         "oneOf": [{"enum": ["steady_state", "initial"]}, {"type": "object", "properties": {"time": {"type": "number"}}, "required": ["time"]}]});
     let orbit_s = json!({"type": "object", "description": "Also classify each edge's sign along this time course from the initial state.",
-        "properties": {"start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer", "minimum": 2}}});
+        "properties": {"start": {"type": "number"}, "end": {"type": "number"}, "points": {"type": "integer", "minimum": 2, "maximum": 100000}}});
     add("interaction_graph", "Signed interaction map from the engine's reduced Jacobian J (which Jacobian is named in jacobian): nodes, edges \
         {source, target, value = J[target][source], scaled, sign, contributingReactions {reaction, sign}, signConstancy} (self-loops have \
         source == target) and feedback loops {species, sign, gainProduct}. Gain products of loops of different lengths are not comparable. \

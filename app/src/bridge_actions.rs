@@ -895,7 +895,7 @@ fn sliders(
     args: &Value,
 ) -> Result<ResultInFrame, String> {
     model_ready(app)?;
-    let adjustable = app.info.as_ref().map(sim::settable).unwrap_or_default();
+    let adjustable = app.info.as_ref().map(sim::slidable).unwrap_or_default();
     let p = app.project.as_mut().unwrap();
     if action == "sliders.set" {
         let changes: BTreeMap<String, f64> = read(&args["values"])?;

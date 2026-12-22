@@ -397,9 +397,15 @@ fn anthropic_text(ev: &Value) -> Result<Option<String>, String> {
         .then(|| d["text"].as_str().unwrap_or("").to_string()).filter(|t| !t.is_empty()))
 }
 
+/// The message of an error reply: `{"error":{"message":..}}`, or `{"error":".."}` as Ollama and llama-server send it.
+fn error_text(v: &Value) -> Option<String> {
+    let e = &v["error"];
+    e["message"].as_str().or(e.as_str()).or(v["message"].as_str()).map(String::from)
+}
+
 fn openai_text(ev: &Value) -> Result<Option<String>, String> {
-    if ev["error"].is_object() {
-        return Err(ev["error"]["message"].as_str().unwrap_or("The API reported a stream error.").to_string());
+    if ev["error"].is_object() || ev["error"].is_string() {
+        return Err(error_text(ev).unwrap_or_else(|| "The API reported a stream error.".into()));
     }
     Ok(ev["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()).map(String::from))
 }
@@ -410,7 +416,8 @@ fn stream_http(ctx: &Ctx, label: &'static str, url: String, headers: Vec<(&'stat
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let run = || -> Result<(), String> {
-            let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false)
+            // no redirects: they would carry the key header and the model to another host
+            let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0)
                 .timeout_connect(Some(Duration::from_secs(30))).timeout_recv_response(Some(Duration::from_secs(180))).build().into();
             let mut req = agent.post(&url).header("content-type", "application/json").header("accept", "text/event-stream");
             for (k, v) in headers { req = req.header(k, v); }
@@ -418,7 +425,7 @@ fn stream_http(ctx: &Ctx, label: &'static str, url: String, headers: Vec<(&'stat
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.into_body().read_to_string().unwrap_or_default();
-                let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from));
+                let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| error_text(&v));
                 return Err(format!("{label} error {}: {}", status.as_u16(), msg.unwrap_or_else(|| status.canonical_reason().unwrap_or("").into())));
             }
             for ev in sse_events(BufReader::new(resp.into_body().into_reader())) {
@@ -501,7 +508,9 @@ fn claude_args(prompt: &str, system: &str, model: Option<&str>, session: Option<
     let allowed = HWACHA_TOOLS.iter().fold(tools.clone(), |a, t| a + ",mcp__hwacha__" + t);
     let (command, args) = hwacha_mcp(root);
     let mcp = json!({"mcpServers": {"hwacha": {"type": "stdio", "command": command, "args": args}}}).to_string();
-    let mut a: Vec<String> = ["-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    // a message that starts with a dash (a list) must not read as an option
+    let prompt = if prompt.starts_with('-') { format!(" {prompt}") } else { prompt.to_string() };
+    let mut a: Vec<String> = ["-p", &prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--tools", &tools, "--allowedTools", &allowed, "--mcp-config", &mcp, "--strict-mcp-config",
         "--append-system-prompt", system].map(String::from).into();
     if let Some(m) = model { a.extend(["--model".into(), m.into()]); }
@@ -658,7 +667,15 @@ fn provider_call(ctx: &Ctx, p: &Value, kind: &str, emit: &mut dyn FnMut(&str), s
     } else {
         chat_openai(ctx, p, emit, kind, skill_text).map(|_| (None, None))
     };
-    match r { Err(_) if ctx.cancelled() => Ok((None, None)), r => r }
+    match r {
+        Err(_) if ctx.cancelled() => Ok((None, None)),
+        // a proxy may echo the key in its error, and the chat file keeps the error
+        Err(mut e) => {
+            if let Some(k) = p["apiKey"].as_str().filter(|k| k.len() >= 8) { e.message = e.message.replace(k, "[API key]"); }
+            Err(e)
+        }
+        r => r,
+    }
 }
 
 fn without(p: &Value, keys: &[&str]) -> Value {
