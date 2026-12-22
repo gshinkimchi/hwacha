@@ -87,7 +87,7 @@ fn anthropic_models_run_tools_and_see_figures() {
             json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"end\": \"soon\"}"}}),
             start(2, json!({"type": "tool_use", "id": "t2", "name": "export_png", "input": {}})),
             json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})]),
-        ("200 OK", vec![json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Done."}})])]);
+        ("200 OK", vec![json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Done."}}), json!({"type": "message_stop"})])]);
     let (r, ev) = chat("anthropic-key", &url, false);
     assert_eq!(r.unwrap()["text"], "Done.");
     assert_eq!(tools_run(&ev), ["simulate", "export_png"]);

@@ -283,9 +283,12 @@ impl MapPanel {
         if let Some(e) = tip {
             let what = match e.sign_constancy.as_str() { "changes" => ", changes sign along the time course", "always_positive" | "always_negative" => ", same sign along the time course", _ => "" };
             let rx: Vec<String> = e.contributing_reactions.iter().map(|c| format!("{} ({})", c.reaction, if c.sign > 0 { "+" } else { "−" })).collect();
-            let text = format!("{} {} {}\nJ = {}   scaled = {}{what}\nReactions: {}", e.source, arrow(e.sign), e.target, num(e.value), num(e.scaled),
+            let text = format!("J = {}   scaled = {}{what}\nReactions: {}", num(e.value), num(e.scaled),
                                if rx.is_empty() { "-".into() } else { rx.join(", ") });
-            resp.on_hover_ui_at_pointer(|ui| { ui.label(text); });
+            resp.on_hover_ui_at_pointer(|ui| {
+                ui.monospace(format!("{} {} {}", e.source, arrow(e.sign), e.target)); // the text font has no ⊣
+                ui.label(text);
+            });
         }
     }
 }

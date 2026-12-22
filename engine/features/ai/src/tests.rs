@@ -207,7 +207,7 @@ fn anthropic_stream_and_mid_stream_error() {
     let (url, req) = serve("200 OK", vec![
         ("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_de", 30),
         ("lta\",\"text\":\"Hello \"}}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n", 30),
-        ("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n", 0)]);
+        ("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", 0)]);
     let (c, ev, _) = ctx();
     let r = chat(&c, &json!({"provider": "anthropic-key", "apiKey": "sk-test-123", "baseUrl": url, "messages": user("hi"),
                              "context": {"antimony": ANT}})).unwrap();
@@ -506,4 +506,19 @@ fn no_redirect_and_no_key_in_errors() {
     }
     assert!(Reply::default().openai(&json!({"error": "model not found"})).is_err());
     assert!(claude_args("- a list", "", None, None, false, Path::new("/"))[1].starts_with(' '));
+}
+
+/// A reply that is not whole says so: a lost connection is an error, the output limit a note after the text.
+#[test]
+fn incomplete_replies_say_so() {
+    let text = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Half\"}}\n\n";
+    let ask = |chunks| {
+        let (url, _rx) = serve("200 OK", chunks);
+        let (c, ev, _) = ctx();
+        (chat(&c, &json!({"provider": "anthropic-key", "apiKey": "k", "baseUrl": url, "messages": user("hi")})), deltas(&ev).concat())
+    };
+    let (r, shown) = ask(vec![(text, 0)]);
+    assert!(r.unwrap_err().message.contains("before the reply was complete") && shown == "Half");
+    let (r, shown) = ask(vec![(text, 0), ("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n", 0)]);
+    assert!(r.is_ok() && shown.starts_with("Half") && shown.contains("output limit"), "{shown}");
 }

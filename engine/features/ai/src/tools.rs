@@ -146,7 +146,7 @@ pub(crate) struct Call { pub id: String, pub name: String, pub args: Result<Valu
 /// One streamed reply, put back together: the next request must repeat it whole, with its tool calls and
 /// thinking blocks as they came.
 #[derive(Default)]
-pub(crate) struct Reply { blocks: Vec<Value>, text: String, reasoning: String, calls: Vec<Value>, stop: String }
+pub(crate) struct Reply { blocks: Vec<Value>, text: String, reasoning: String, calls: Vec<Value>, pub stop: String }
 
 /// The message of an error reply: `{"error":{"message":..}}`, or `{"error":".."}` as Ollama and llama-server send it.
 pub(crate) fn error_text(v: &Value) -> Option<String> {
@@ -166,6 +166,7 @@ impl Reply {
         }
         let d = &ev["delta"];
         if let Some(s) = d["stop_reason"].as_str() { self.stop = s.into(); }
+        if ev["type"] == "message_stop" && self.stop.is_empty() { self.stop = "end_turn".into(); }
         if ev["type"] == "content_block_start" {
             let mut b = ev["content_block"].clone();
             if b["type"] == "tool_use" { b["input"] = json!(""); } // the JSON text until the block is complete

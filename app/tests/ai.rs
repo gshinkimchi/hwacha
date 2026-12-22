@@ -36,6 +36,7 @@ fn fake_anthropic() -> (String, std::sync::mpsc::Receiver<String>) {
             s.flush().unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
+        write!(s, "data: {{\"type\":\"message_stop\"}}\n\n").unwrap();
     });
     (url, rx)
 }

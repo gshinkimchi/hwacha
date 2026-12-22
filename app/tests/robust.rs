@@ -181,3 +181,30 @@ fn consent_shows_over_open_options() {
     h.run_steps(4);
     assert!(h.query_by_label("Allow for this session").is_some());
 }
+
+/// While the model text has an error, the last scan stays drawn.
+#[test]
+fn scan_stays_drawn_over_a_model_error() {
+    let mut h = open(&dir("scan-error"));
+    h.state_mut().run_task(hwacha::Task::Scan);
+    settle(&mut h);
+    let n = h.state().plotted().len();
+    assert!(n > 0, "{:?}", h.state().run_error());
+    h.state_mut().set_editor_text("A -> ; ; k*");
+    settle(&mut h);
+    assert!(matches!(h.state().status(), ModelStatus::Error(_)));
+    assert_eq!(h.state().plotted().len(), n);
+}
+
+/// Every sign the app itself writes has a glyph: the harness panics on one that would show as an empty box.
+#[test]
+fn reversible_reactions_draw_in_annotate() {
+    let mut h = open(&dir("signs"));
+    h.state_mut().set_editor_text("J1: A -> B; k1*A - k2*B\nJ2: B => ; k1*B\nA = 1; B = 0; k1 = 1; k2 = 1");
+    settle(&mut h);
+    h.get_by_label("Annotate").click();
+    h.run_steps(6);
+    h.query_all_by_label("Reactions").last().unwrap().click(); // the tab, not the count above it
+    h.run_steps(6);
+    assert!(h.query_by_label("⇌").is_some() && h.query_by_label("∅").is_some());
+}

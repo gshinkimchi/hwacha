@@ -277,11 +277,12 @@ impl Bifurcation {
         if !odd.is_empty() {
             Callout::new(CalloutTone::Warning).title("Some branches ended early").body(odd.join("\n")).tinted().show(ui, |_| {});
         }
-        ui.horizontal(|ui| {
+        let narrow = ui.available_width() < 520.0; // too narrow for one row: the buttons go under the text
+        let row = |ui: &mut egui::Ui| {
             let ends: Vec<String> = self.branches.iter().map(|b| format!("{} {}", b.id, stop_words(&b.stop))).collect();
             ui.label(RichText::new(format!("{} branches, {pts} points, {} special points", self.branches.len(), self.special.len())).color(ui.visuals().weak_text_color()))
                 .on_hover_text(ends.join("\n"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let buttons = |ui: &mut egui::Ui| {
                 if ui.add(Button::new("Export CSV").outline()).on_hover_text("Branch points: parameter, every species, stability").clicked() {
                     self.save(ctx, "CSV", "csv", "bifurcation.csv", self.csv());
                 }
@@ -290,8 +291,10 @@ impl Bifurcation {
                     let body = hwacha_engine::serde_json::to_string_pretty(self.raw.as_ref().unwrap()).unwrap_or_default();
                     self.save(ctx, "bifurcata/1 JSON", "json", "bifurcation.json", body);
                 }
-            });
-        });
+            };
+            if narrow { ui.horizontal_wrapped(buttons) } else { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons) };
+        };
+        if narrow { ui.vertical(row) } else { ui.horizontal(row) };
     }
 
     fn table(&mut self, ui: &mut egui::Ui) {

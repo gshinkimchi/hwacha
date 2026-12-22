@@ -601,8 +601,6 @@ fn pathway_edit_schema_is_enough_to_use_it() {
     assert!(!err && r["antimony"].as_str().unwrap().contains("J2: S2 -> "), "no name given: {r}");
 }
 
-const GLYCOLYSIS: &str = include_str!("../assets/examples/jana-wolf-glycolytic-model.txt");
-
 /// A call runs on the model that was loaded when it was sent, also when the client loads the next one at once.
 #[test]
 fn calls_keep_their_model() {
@@ -632,12 +630,12 @@ fn server_ends_with_its_client() {
     let root = std::env::temp_dir().join(format!("hwacha-mcp-orphan-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let call = |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
-    let scan = json!({"parameter": "init([ATP])", "start": 1, "stop": 2, "steps": 1000, "mode": "time_course", "points": 20000, "end": 500});
-    std::fs::write(root.join("calls"), format!("{}\n{}\n", call(1, "load_model", json!({"antimony": GLYCOLYSIS})), call(2, "parameter_scan", scan))).unwrap();
+    let endless = json!({"stochastic": true, "end": 1000000, "points": 2}); // 1e15 events
+    std::fs::write(root.join("calls"), format!("{}\n{}\n", call(1, "load_model", json!({"antimony": "-> S; k; k = 1e9; S = 0"})), call(2, "simulate", endless))).unwrap();
     let out = Command::new("sh").args(["-c", "\"$0\" mcp --root . < calls > replies 2> log & echo $!; sleep 1; kill -0 $! && echo running", env!("CARGO_BIN_EXE_hwacha")])
         .current_dir(&root).env("HWACHA_DATA", root.join("data")).env("HWACHA_BRIDGE_DIR", root.join("bridge")).output().unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
-    let (pid, state) = out.trim().split_once('\n').expect("the scan must outlast its client");
+    let (pid, state) = out.trim().split_once('\n').expect("the run must outlast its client");
     assert_eq!(state, "running");
     let alive = || Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
     for _ in 0..50 { if !alive() { break; } std::thread::sleep(Duration::from_millis(100)); }

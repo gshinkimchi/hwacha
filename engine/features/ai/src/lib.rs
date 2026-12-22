@@ -513,7 +513,11 @@ fn chat_http(ctx: &Ctx, p: &Value, api: &Api, emit: &mut dyn FnMut(&str), skill_
             }
             Err(e) => return Err(e),
         }
+        // every Messages API reply ends with a stop reason; one without it lost its connection
+        if api.anthropic && reply.stop.is_empty() { return Err(Error::runtime("The connection closed before the reply was complete.")); }
+        let cut = reply.stop == "max_tokens" || reply.stop == "length";
         let (message, calls) = reply.finish()?;
+        if cut && said { emit("\n\n*The reply reached the model's output limit and stops here.*"); }
         let Some(t) = tools.as_mut().filter(|_| !calls.is_empty() && round < TOOL_ROUNDS) else { break };
         history.push(message);
         history.extend(t.run(ctx, api.anthropic, &calls)?);

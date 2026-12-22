@@ -1072,7 +1072,7 @@ fn reaction_equation(
     ui.horizontal_wrapped(|ui| {
         let mut side = |ui: &mut egui::Ui, participants: &[(String, String)]| {
             if participants.is_empty() {
-                ui.label("∅");
+                ui.monospace("∅"); // the text font has no such sign
             }
             for (i, (id, coefficient)) in participants.iter().enumerate() {
                 if i > 0 {
@@ -1139,7 +1139,7 @@ fn reaction_equation(
             }
         };
         side(ui, &reaction.reactants);
-        ui.label(if reaction.reversible { "⇌" } else { "→" });
+        ui.monospace(if reaction.reversible { "⇌" } else { "→" });
         side(ui, &reaction.products);
     });
     jump

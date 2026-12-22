@@ -837,7 +837,8 @@ impl State {
         let xs: Vec<f64> = t.column(x).collect();
         let per = match &self.outcome { Some(Outcome::Scan { per_value, .. }) => *per_value, _ => 0 };
         // a scan keeps the variables selected when it ran: the Y Axis checkboxes hide the rest without a re-run (#44)
-        let sel = match &self.outcome { Some(Outcome::Scan { .. }) if self.project.is_some() => Some(self.selection()), _ => None };
+        // (empty: the text has an error now, so there are no defaults to go by)
+        let sel = match &self.outcome { Some(Outcome::Scan { .. }) if self.project.is_some() => Some(self.selection()).filter(|v| !v.is_empty()), _ => None };
         let shown = |c: &String| sel.as_ref().is_none_or(|v| v.contains(&c.rsplit_once(" [").map_or(c.clone(), |(v, _)| v.to_string())));
         // column 0 is time (or the scanned value): never a curve, also when another variable is the x axis (#34)
         let mut s: Vec<Series> = t.columns.iter().enumerate().filter(|(i, c)| *i != x && *i != 0 && shown(c)).map(|(i, c)| {
