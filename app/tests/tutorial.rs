@@ -23,6 +23,10 @@ const BIRTH_DEATH: &str = "J1: -> X; k1\nJ2: X -> ; k2*X\nk1 = 500; k2 = 0.5; X 
 /// Bistable switch dx/dt = k + x - x^3; the comment block sets the bifurcation parameter and range.
 const BISTABLE: &str = "/*\n[bifurcation]\nparameter: k\nmin: -1\nmax: 1\n*/\nJ1: -> x; k + x - x^3\nk = 0; x = 1.5\n";
 
+/// The first steps of glycolysis with feedback of FBP on hexokinase, for the Analyze and Annotate scenes.
+const GLYCOLYSIS: &str = "J1: $glucose -> G6P; v1*glucose/(1 + FBP/Ki)\nJ2: G6P -> F6P; k2*G6P - k2r*F6P\nJ3: F6P -> FBP; k3*F6P\nJ4: FBP -> pyruvate; k4*FBP\nJ5: pyruvate -> ; k5*pyruvate\n\
+glucose = 5; v1 = 1; Ki = 0.5; k2 = 2; k2r = 1\nk3 = 1; k4 = 0.6; k5 = 0.4\n";
+
 /// The app plus what the recording draws over it.
 struct Rec { app: HwachaApp, caption: String, age: u32, cursor: Pos2, down: bool, top: bool }
 
@@ -361,7 +365,7 @@ fn tutorial() {
 
     // 1. Projects and toolbar
     t.chapter("Projects, toolbar and example models");
-    t.say("Welcome to Hwacha, systems biology modeling in pure Rust");
+    t.say("Hwacha 1.0: build, simulate and fit biochemical models");
     t.idle(2.2);
     t.say("Your projects are listed on the start screen");
     t.idle(0.6);
@@ -568,6 +572,29 @@ fn tutorial() {
     t.click("What this checks");
     t.idle(2.2);
 
+    t.say("Paste the first steps of glycolysis");
+    t.paste_model(GLYCOLYSIS);
+    t.toolbar("Analyze");
+    t.say("Analyze: which species activates or inhibits which, at the steady state");
+    t.idle(0.8);
+    t.click("Make Interaction Map");
+    t.wait("map", 1.5, |h| h.query_by_label_contains("Symbolic signs").is_some());
+    t.idle(2.4);
+    t.say("Frequency response: gain and phase from a parameter to a species");
+    t.click("Frequency response");
+    t.wait("Compute enabled", 1.0, |h| h.query_by_label("Compute").is_some_and(|r| !r.accesskit_node().is_disabled()));
+    t.click("Compute");
+    t.wait("Bode plot", 1.5, |h| h.query_by_label("Copy table").is_some());
+    t.idle(2.4);
+    t.say("Annotate: link each species to ChEBI, UniProt or KEGG");
+    t.toolbar("Annotate");
+    t.wait("suggestions", 1.0, |h| h.query_by_label("Annotation review").is_some());
+    t.idle(1.6);
+    t.click("Accept all high-confidence");
+    t.settle(0.8);
+    t.say("Accepted terms go into the model text and into the SBML export");
+    t.idle(2.2);
+
     t.say("Pathway gives the diagram the width: Apply and Reload sit above it");
     t.toolbar("Pathway");
     t.wait("diagram", 1.5, |h| h.query_by_label("Diagram matches the model").is_some());
@@ -613,7 +640,7 @@ fn tutorial() {
     t.click("Anthropic API key");
     t.type_text("sk-ant-demo-key");
     t.idle(0.3);
-    t.say("This demo uses a local endpoint, so nothing leaves the machine");
+    t.say("This demo plays back a prepared reply from a local test server");
     t.click("Assistant settings");
     t.idle(0.5);
     let url = fake_anthropic();
@@ -677,7 +704,7 @@ fn tutorial() {
     t.idle(1.2);
     t.click("Assistant options");
     t.idle(0.3);
-    t.say("That is Hwacha. Everything ran offline, in pure Rust");
+    t.say("Hwacha 1.0.0 for macOS, Windows and Linux");
     t.move_to(pos2(SIZE.0 * 0.7, SIZE.1 * 0.45));
     t.idle(2.5);
     t.finish();

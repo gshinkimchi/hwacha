@@ -16,6 +16,8 @@ pub struct Editor {
     undo: Vec<String>,
     redo: Vec<String>,
     last_typed: f64,
+    /// Another model was opened: show it from line 1.
+    pub top: bool,
 }
 
 pub const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
@@ -23,7 +25,7 @@ pub const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus
 pub const REDO_Y: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 
 impl Editor {
-    pub fn new(text: String) -> Editor { Editor { text, ..Default::default() } }
+    pub fn new(text: String) -> Editor { Editor { text, top: true, ..Default::default() } }
 
     /// An edit made by the app: one undo step.
     pub fn replace(&mut self, text: String) {
@@ -57,7 +59,13 @@ impl Editor {
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
             ui.fonts_mut(|f| f.layout_job(highlight(buf.as_str(), &font, &p, error_line)))
         };
-        egui::ScrollArea::both().auto_shrink([false, false]).id_salt("editor_scroll").show(ui, |ui| {
+        let row_height = line_height(&font).unwrap_or(font.size);
+        // fills the pane, no more: a short model must not scroll
+        let view = ui.available_height();
+        let rows = lines.max((view / row_height) as usize);
+        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]).id_salt("editor_scroll");
+        if std::mem::take(&mut self.top) { scroll = scroll.scroll_offset(egui::Vec2::ZERO); }
+        scroll.show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let digits = lines.to_string().len().max(2);
                 let gutter: String = (1..=lines).map(|n| format!("{n:>digits$}\n")).collect();
@@ -67,9 +75,8 @@ impl Editor {
                     job.append(&format!("{l}\n"), 0.0, TextFormat { font_id: font.clone(), color: c, line_height: line_height(&font), ..Default::default() });
                 }
                 // the gutter sits on a slightly different shade from the text, as long as the editor (#13)
-                let rows = lines.max(24) as f32 * line_height(&font).unwrap_or(font.size);
                 egui::Frame::NONE.fill(gutter_bg(&p)).inner_margin(egui::Margin { left: 4, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
-                    ui.set_min_height(rows);
+                    ui.set_min_height(view.max(rows as f32 * row_height));
                     ui.add(egui::Label::new(job).selectable(false));
                 });
                 let out = egui::TextEdit::multiline(&mut self.text)
@@ -77,7 +84,7 @@ impl Editor {
                     .code_editor()
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(lines.max(24))
+                    .desired_rows(rows)
                     .lock_focus(true)
                     .layouter(&mut layouter)
                     .show(ui);

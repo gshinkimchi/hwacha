@@ -1083,6 +1083,7 @@ impl State {
     ) {
         let replaced = self.editor.text != text;
         self.editor.replace(text);
+        self.editor.top = true;
         if let Some(p) = &mut self.project {
             if let Some((start, end, points)) = preset {
                 (p.time_course.start, p.time_course.end, p.time_course.points) = (start, end, points);

@@ -1087,3 +1087,31 @@ fn sliders_fit_a_narrow_pane() {
     assert!(title.max.y < h.get_by_label("Filter sliders").rect().min.y, "{title:?}");
     assert!(h.get_by_label_contains("Model Error: ").rect().max.x < h.get_by_label("Nitro").rect().min.x);
 }
+
+/// A model that fits in its pane does not scroll away, and another model opens at line 1.
+#[test]
+fn editor_scrolls_only_long_models() {
+    let mut h = harness("editor-scroll", false);
+    settle(&mut h);
+    h.set_size(egui::vec2(1100.0, 620.0));
+    let wheel = |h: &mut Harness<'_, HwachaApp>, delta: f32| {
+        let at = h.get_by_label("Antimony model").rect().left_top() + egui::vec2(150.0, 60.0);
+        h.event(egui::Event::PointerMoved(at.max(egui::pos2(0.0, 200.0))));
+        h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, delta), phase: egui::TouchPhase::Move,
+                                          source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE });
+        h.run_steps(30);
+    };
+    let top = |h: &Harness<'_, HwachaApp>| h.get_by_label("Antimony model").rect().top();
+    h.state_mut().set_editor_text("S1 -> S2; k1*S1\nk1 = 0.1; S1 = 10; S2 = 0\n");
+    settle(&mut h);
+    let line1 = top(&h);
+    wheel(&mut h, -200.0);
+    assert_eq!(top(&h), line1, "a short model scrolled");
+    h.state_mut().set_editor_text(&format!("S1 -> S2; k1*S1\nk1 = 0.1; S1 = 10; S2 = 0\n{}", "// note\n".repeat(200)));
+    settle(&mut h);
+    wheel(&mut h, -200.0);
+    assert!(top(&h) < line1 - 100.0, "a long model must scroll");
+    h.state_mut().load_example("Feedback Oscillator Model");
+    settle(&mut h);
+    assert!(top(&h) >= line1, "another model opens at line 1"); // below the Undo hint
+}
