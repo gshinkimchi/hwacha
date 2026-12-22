@@ -374,6 +374,13 @@ fn steady_state_after_events_and_far_from_the_start() {
     for never in ["-> S; 1 + sin(time)\nS -> ; S\nS = 0", "-> S; 1\nS = 0; at time > 5: S = 0"] {
         assert!(steady(never).unwrap_err().message.contains("No steady state"), "{never}");
     }
+    // a dose that washes out, and a decay: the state settles at 0
+    for zero in ["S -> ; k*S; k = 0.5; S = 0; at time > 5: S = 10", "x = 1; x' = -x", "A -> B; k*A; B -> ; k*B; k = 0.5; A = 10; B = 0; at time > 5: A = A + 10"] {
+        let s = steady(zero).unwrap();
+        assert!(!s.concentrations.is_empty() && s.concentrations.iter().all(|c| c.value.abs() < 1e-9), "{zero}: {:?}", s.concentrations);
+    }
+    // too slow to have settled, and far below 1
+    assert!(steady("S -> ; k*S; k = 1e-7; S = 1e-9; at time > 5: k = 1e-7").unwrap_err().message.contains("No steady state"));
     // only rate rules: an oscillator has none, a decay to 2 has one
     assert!(steady("x = 1; y = 0; x' = y; y' = -x").unwrap_err().message.contains("No steady state"));
     let decay = steady("x = 1; x' = 2 - x").unwrap();

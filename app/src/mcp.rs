@@ -407,9 +407,8 @@ impl Server {
         let params: Vec<(String, f64)> = match a["parameters"].as_object().filter(|m| !m.is_empty()) {
             Some(_) => values(&a["parameters"])?,
             None => {
-                let f = self.fit(&a["fit_id"])?;
-                f["result"]["parameters"].as_array().into_iter().flatten()
-                    .filter_map(|p| Some((p["id"].as_str()?.to_string(), p["estimate"].as_f64()?))).collect()
+                // the fixed values that the fit used too, and no parameter that only a condition has
+                values(&self.fit(&a["fit_id"])?["result"]["modelValues"])?
             }
         };
         let (new, missing) = hwacha_pathway::set_values(&src, &params)?;
@@ -497,8 +496,20 @@ fn plot_text(s: &str, size: f64, x: f64, y: f64, anchor: f64) -> String {
 
 fn plot_range(v: impl Iterator<Item = f64>, pad: f64) -> (f64, f64) {
     let (lo, hi) = v.filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
-    let (lo, hi) = if !lo.is_finite() { (0.0, 1.0) } else if hi - lo < 1e-9 * hi.abs().max(lo.abs()).max(1.0) { (lo - 0.5, hi + 0.5) } else { (lo, hi) };
+    let (lo, hi) = if !lo.is_finite() { (0.0, 1.0) } else if hi - lo <= 1e-9 * hi.abs().max(lo.abs()) {
+        let d = if hi == 0.0 { 0.5 } else { 0.5 * hi.abs() };
+        (lo - d, hi + d)
+    } else { (lo, hi) };
     (lo - pad * (hi - lo), hi + pad * (hi - lo))
+}
+
+/// A tick label with the digits that tell it from the next one, `step` away.
+fn plot_num(v: f64, step: f64) -> String {
+    let digits = 2 - step.log10().floor() as i32;
+    if v.abs() < 1e-6 * step { return "0".into(); }
+    if digits > 6 || v.abs() >= 1e6 { return format!("{v:.*e}", (digits + v.abs().log10().floor() as i32).max(0) as usize); }
+    let s = format!("{v:.*}", digits.max(0) as usize);
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').into() } else { s }
 }
 
 /// Opening SVG with axes, coordinate transforms and the first legend entry's origin.
@@ -507,15 +518,14 @@ fn plot_frame(title: &str, xl: &str, yl: &str, (x0, x1): (f64, f64), (y0, y1): (
     let (w, h, l, r, t, b) = (960.0, 600.0, 90.0, 190.0, 50.0, 70.0);
     let px = move |v: f64| l + (v - x0) / (x1 - x0) * (w - l - r);
     let py = move |v: f64| h - b - (v - y0) / (y1 - y0) * (h - t - b);
-    let num = |v: f64| { let s = format!("{v:.4}"); s.trim_end_matches('0').trim_end_matches('.').to_string() };
     let mut o = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" fill="#fff"/>"##);
     o += &format!(r##"<rect x="{l}" y="{t}" width="{}" height="{}" fill="none" stroke="#444"/>"##, w - l - r, h - t - b);
     for i in 0..=5 {
         let f = i as f64 / 5.0;
         let (xv, yv) = (x0 + f * (x1 - x0), y0 + f * (y1 - y0));
         o += &format!(r##"<path stroke="#ddd" d="M{0} {t}V{1}M{l} {2}H{3}"/>"##, px(xv), h - b, py(yv), w - r);
-        o += &plot_text(&num(xv), 13.0, px(xv), h - b + 20.0, 0.5);
-        o += &plot_text(&num(yv), 13.0, l - 8.0, py(yv) + 4.0, 1.0);
+        o += &plot_text(&plot_num(xv, (x1 - x0) / 5.0), 13.0, px(xv), h - b + 20.0, 0.5);
+        o += &plot_text(&plot_num(yv, (y1 - y0) / 5.0), 13.0, l - 8.0, py(yv) + 4.0, 1.0);
     }
     o += &plot_text(title, 18.0, (l + w - r) / 2.0, t - 18.0, 0.5);
     o += &plot_text(xl, 15.0, (l + w - r) / 2.0, h - 22.0, 0.5);
@@ -673,6 +683,18 @@ fn tool_name(h: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn small_values_fill_the_plot() {
+        let range = super::plot_range([0.0, 5e-10].into_iter(), 0.0);
+        assert_eq!(range, (0.0, 5e-10));
+        let labels = |lo: f64, hi: f64| (0..=5).map(|i| super::plot_num(lo + (hi - lo) * i as f64 / 5.0, (hi - lo) / 5.0)).collect::<Vec<_>>();
+        assert_eq!(labels(0.0, 5e-10), ["0", "1.00e-10", "2.00e-10", "3.00e-10", "4.00e-10", "5.00e-10"]);
+        assert_eq!(labels(0.0, 20.0), ["0", "4", "8", "12", "16", "20"]);
+        assert_eq!(labels(0.0, 1000.0), ["0", "200", "400", "600", "800", "1000"]);
+        let (lo, hi) = super::plot_range([3.0, 3.0].into_iter(), 0.0);
+        assert!(lo < 3.0 && hi > 3.0 && super::plot_range([0.0].into_iter(), 0.0) == (-0.5, 0.5));
+    }
+
     #[test]
     fn names_and_parameter_update() {
         assert_eq!(super::tool_name("calib.parseData"), "calib_parse_data");

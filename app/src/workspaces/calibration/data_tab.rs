@@ -1,7 +1,7 @@
 //! Calibrate's Data tab (FMX 6.2, 13.4): import, paste or clear tables (one experiment each), then the picked experiment's
 //! kind, weighting, mapping row and editable grid and its observable expressions. From two datasets on (FMX level 1) a
 //! dataset list sits at the left and a conditions line under the grid; a condition can be unknown and fitted (level 3).
-use super::{Calibrate, Experiment, Param, WEIGHTINGS, cell, model_name, muted, named, obs_id, parse_num, s};
+use super::{Calibrate, Experiment, Param, WEIGHTINGS, cell, exact, model_name, muted, named, obs_id, parse_num, s};
 use crate::workspaces::{AppCtx, num};
 use egui::{RichText, Role};
 use elegance::{Accent, Badge, BadgeTone, Button, Callout, CalloutTone, Checkbox, CollapsingSection, SegmentedControl, Select, TextArea, TextInput, Theme};
@@ -93,7 +93,7 @@ fn conditions(e: &mut Experiment, sel: usize, keys: &[String], params: &mut Vec<
                     drop_unknown(params, &id);
                     let x = parse_num(v).unwrap_or(1.0);
                     let (lower, upper, log) = if x > 0.0 { (num(x / 100.0), num(x * 100.0), true) } else { ("0".into(), "1".into(), false) };
-                    params.push(Param { id: id.clone(), fit: true, value: num(x), lower, upper, log, by_hand: false, source: "condition".into() });
+                    params.push(Param { id: id.clone(), fit: true, value: exact(x), lower, upper, log, by_hand: false, source: "condition".into() });
                     *v = id;
                 } else if let Some(old) = drop_unknown(params, v) { *v = old; }
             }

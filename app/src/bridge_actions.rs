@@ -800,6 +800,11 @@ fn simulate(
             let args: TimeArgs = read(args)?;
             let mut time = p.time_course.clone();
             time_settings(&mut time, &args)?;
+            // a name that the model does not have would fail this run and stay in the project, out of the Y Axis list
+            let known: Vec<String> = app.model.info.as_ref().into_iter().flat_map(sim::variable_groups).flat_map(|(_, names)| names).collect();
+            if let Some(name) = args.selections.iter().flatten().find(|name| !known.contains(name)) {
+                return Err(format!("Unknown variable {name:?}. The model has: {}.", known.join(", ")));
+            }
             if time.start < 0.0 || time.end > 1e7 || time.points > 10_000_000 {
                 return Err("Time must be between 0 and 10,000,000 and points at most 10,000,000.".into());
             }

@@ -9,7 +9,7 @@ mod params;
 mod plots;
 mod results;
 
-use super::{AppCtx, Job, Workspace, num};
+use super::{AppCtx, Job, Workspace};
 use egui::RichText;
 use elegance::{SegmentedControl, Theme};
 use hwacha_calibration::data::cell;
@@ -131,6 +131,8 @@ fn hash(t: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::collec
 fn f(v: &Value) -> f64 { v.as_f64().unwrap_or(f64::NAN) }
 fn s(v: &Value) -> String { v.as_str().unwrap_or("").to_string() }
 fn parse_num(t: &str) -> Option<f64> { t.trim().parse::<f64>().ok().filter(|v| v.is_finite()) }
+/// A number as text that reads back as the same number: a rounded one would reach the fit and the model.
+fn exact(v: f64) -> String { if v == 0.0 || !v.is_finite() || (1e-4..1e6).contains(&v.abs()) { v.to_string() } else { format!("{v:e}") } }
 /// Observable id from a header: identifier-safe.
 fn obs_id(c: &str) -> String {
     let mut o: String = c.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' }).collect();
@@ -165,7 +167,7 @@ impl Default for Param {
 
 impl Param {
     fn from(v: &Value) -> Param {
-        Param { id: s(&v["id"]), fit: v["fit"] != false, value: num(f(&v["value"])), lower: num(f(&v["lower"])), upper: num(f(&v["upper"])),
+        Param { id: s(&v["id"]), fit: v["fit"] != false, value: exact(f(&v["value"])), lower: exact(f(&v["lower"])), upper: exact(f(&v["upper"])),
                 log: v["scale"] == "log10", by_hand: false, source: v["boundSource"].as_str().unwrap_or("user").into() }
     }
     /// The row's own problem, in words (the engine's validation covers the rest).
@@ -209,7 +211,7 @@ impl Experiment {
             for (_, o) in &obs { r.push(o["values"][i].clone()); if !o["sd"].is_null() { r.push(o["sd"][i].clone()); } }
             json!(r)
         }).collect();
-        let cond = e["conditions"].as_object().map_or(vec![], |c| c.iter().map(|(k, v)| (k.clone(), num(f(v)))).collect());
+        let cond = e["conditions"].as_object().map_or(vec![], |c| c.iter().map(|(k, v)| (k.clone(), exact(f(v)))).collect());
         let parsed = json!({"columns": cols, "rows": rows, "layout": "wide", "timeColumn": "time", "columnInfo": info, "notes": notes});
         Experiment { on: true, id: s(&e["id"]), file: "PEtab".into(), cells: cells_of(&parsed), parsed, map, cond, map_job: None, kind: "time".into(), dose: String::new(),
                      weighting: "mean".into(), multiplier: "1".into(), transform: Default::default(), transform_undo: vec![] }
@@ -302,11 +304,10 @@ impl Calibrate {
     /// Background results, every frame.
     fn poll(&mut self, ctx: &mut AppCtx) {
         self.model = hash(ctx.antimony());
-        if self.seen.as_deref() != Some(ctx.antimony()) && self.info.is_none() {
+        if self.seen.as_deref() != Some(ctx.antimony()) {
             self.seen = Some(ctx.antimony().to_string());
             self.info = Some(ctx.spawn("model.info", json!({})));
-            // a reopened project has its rows but still wants fresh suggestions for Reset to suggested
-            if (self.params.is_empty() || self.suggested.is_empty()) && self.suggest.is_none() { self.suggest = Some(ctx.spawn("calib.suggestParameters", json!({}))); }
+            self.suggest = Some(ctx.spawn("calib.suggestParameters", json!({})));
         }
         if let Some(Some(r)) = self.info.as_mut().map(Job::take) {
             self.info = None;
@@ -320,10 +321,10 @@ impl Calibrate {
             self.suggest = None;
             match r {
                 Ok(v) => {
-                    self.suggested = v["parameters"].as_array().into_iter().flatten().map(|v| { let mut p = Param::from(v); p.rescale(); p }).collect();
-                    if self.params.is_empty() { self.params = self.suggested.clone(); }
+                    self.follow_model(v["parameters"].as_array().into_iter().flatten().map(|v| { let mut p = Param::from(v); p.rescale(); p }).collect());
                 }
-                Err(e) => ctx.error(e),
+                // a half-typed model: the rows wait for the next one that loads
+                Err(e) => if self.params.is_empty() { ctx.error(e) },
             }
         }
         let mut done = vec![];
@@ -351,7 +352,9 @@ impl Calibrate {
             self.validated.1 = Some(r.unwrap_or_else(|e| json!({"ok": false, "errors": [e], "warnings": []})));
         }
         let key = self.problem().to_string();
-        if self.validate.is_none() && key != self.validated.0 && !self.exps.is_empty() && !self.params.is_empty() {
+        // the rows are about to follow an edited model: no run before they do
+        if self.suggest.is_some() { self.validated = Default::default(); }
+        else if self.validate.is_none() && key != self.validated.0 && !self.exps.is_empty() && !self.params.is_empty() {
             self.validated = (key, None);
             self.validate = Some(ctx.spawn("calib.validate", json!({"problem": self.problem()})));
         }
@@ -361,6 +364,7 @@ impl Calibrate {
                 Ok(v) => {
                     for e in v["problem"]["experiments"].as_array().into_iter().flatten() { self.exps.push(Experiment::from_problem(e, &v["notes"])); }
                     self.params = v["problem"]["parameters"].as_array().into_iter().flatten().map(Param::from).collect();
+                    self.suggested.clear(); // of the model before: these rows are not edits of them
                     self.estimate = v["problem"]["objective"] == "gauss_nll";
                     ctx.propose_model("PEtab model", s(&v["antimony"]));
                 }
@@ -405,7 +409,7 @@ impl Calibrate {
                     Ok(v) => {
                         // FMX: the fitted values become the start values; Reset parameters brings back the pre-fit ones
                         for q in v["parameters"].as_array().into_iter().flatten() {
-                            if let Some(p) = self.params.iter_mut().find(|p| p.id == s(&q["id"])) { p.value = num(f(&q["estimate"])); }
+                            if let Some(p) = self.params.iter_mut().find(|p| p.id == s(&q["id"])) { p.value = exact(f(&q["estimate"])); }
                         }
                         if let Some((p, m)) = self.pending.take() { (self.ran, self.fit_src[0]) = (Some(p), m); }
                         self.fit_src[1] = hash(&s(&v["antimony"])); self.result = Some(v);
@@ -414,6 +418,26 @@ impl Calibrate {
                     }
                     Err(e) => { self.pending = None; self.error = Some(e); }
                 }
+            }
+        }
+    }
+
+    /// New suggestions after a model edit. What still reads as suggested follows the model; what the user typed stays.
+    fn follow_model(&mut self, new: Vec<Param>) {
+        // the model text holds 15 digits of a fitted value
+        let same = |a: &str, b: &str| match (parse_num(a), parse_num(b)) { (Some(a), Some(b)) => (a - b).abs() <= 1e-12 * a.abs().max(b.abs()), _ => a == b };
+        let old = std::mem::replace(&mut self.suggested, new.clone());
+        if self.params.is_empty() { self.params = new; return; }
+        if old.is_empty() { return; } // rows from a file, or saved without their suggestions
+        self.params.retain(|p| p.source == "condition" || new.iter().any(|n| n.id == p.id) || !old.iter().any(|o| o.id == p.id));
+        for n in new {
+            match (self.params.iter_mut().find(|p| p.id == n.id), old.iter().find(|o| o.id == n.id)) {
+                (Some(p), Some(o)) => {
+                    if same(&p.value, &o.value) { p.value = n.value; }
+                    if same(&p.lower, &o.lower) && same(&p.upper, &o.upper) { (p.lower, p.upper) = (n.lower, n.upper); p.rescale(); }
+                }
+                (None, None) => self.params.push(n),
+                _ => {}
             }
         }
     }
@@ -525,7 +549,7 @@ impl Workspace for Calibrate {
     /// ponytail: DefaultHasher may change between Rust releases, so a rebuilt app can show a saved fit as stale (safe side).
     fn state(&self) -> Option<Value> {
         macro_rules! keep { ($($f:ident),*) => { json!({$(stringify!($f): self.$f),*}) } }
-        Some(keep!(exps, sel, params, method, polish, estimate, objective, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src))
+        Some(keep!(exps, sel, params, suggested, method, polish, estimate, objective, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src))
     }
     fn restore(&mut self, state: Option<&Value>) {
         self.stop_bridge();
@@ -533,7 +557,7 @@ impl Workspace for Calibrate {
         let Some(v) = state else { return };
         // each field on its own: one that does not read keeps its default
         macro_rules! load { ($($f:ident),*) => { $(if let Some(x) = v.get(stringify!($f)).and_then(|x| serde_json::from_value(x.clone()).ok()) { self.$f = x; })* } }
-        load!(exps, sel, params, method, polish, estimate, objective, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src);
+        load!(exps, sel, params, suggested, method, polish, estimate, objective, starts, sampler, seed, maxiter, tol, population, boot_n, boot_kind, plot_exp, resid_show, ran, result, fit_src);
         self.sel = self.sel.min(self.exps.len().saturating_sub(1));
     }
     /// Polls the jobs; the bar above the panels says what the problem is.

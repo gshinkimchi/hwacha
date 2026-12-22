@@ -408,7 +408,8 @@ mod tests {
         let table = crate::sim::Table { columns: vec!["time".into(), "r".into()], rows: vec![vec![0.0, f64::NEG_INFINITY], vec![1.0, 2.0]] };
         let mut session = hwacha_engine::Session::default();
         session.load_model(Some("J: A -> B; k*A; A = 1; k = 1")).unwrap();
-        let steady = session.steady_state(None, &Default::default()).unwrap();
+        let mut steady = session.steady_state(None, &Default::default()).unwrap();
+        (steady.value, steady.concentrations[1].value, steady.eigen_values[0].1) = (f64::NAN, f64::INFINITY, f64::NAN);
         assert!(steady.elasticities.values[0][0].is_nan());
         for o in [crate::sim::Outcome::TimeCourse(table), crate::sim::Outcome::Steady(steady)] {
             p.history.push(serde_json::from_value(serde_json::json!({"when": 0, "kind": o.kind(), "model": STARTER})).unwrap());
@@ -418,7 +419,8 @@ mod tests {
         let back = s.load(&p.id).unwrap();
         let (Some(crate::sim::Outcome::TimeCourse(t)), Some(crate::sim::Outcome::Steady(st))) = (&back.history[0].result, &back.history[1].result) else { panic!() };
         assert!(t.rows[0][1].is_nan() && t.rows[1] == [1.0, 2.0]);
-        assert!(st.elasticities.values[0][0].is_nan() && st.concentrations.len() == 2);
+        assert!(st.elasticities.values[0][0].is_nan() && st.value.is_nan() && st.concentrations[1].value.is_nan() && st.eigen_values[0].1.is_nan());
+        assert!(st.concentrations[0].value.is_finite() && st.eigen_values[0].0.is_finite());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

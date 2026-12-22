@@ -21,13 +21,19 @@ fn nan_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<f64>>, D::
     Ok(rows.into_iter().map(|r| r.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect()).collect())
 }
 
-/// A saved steady state: its matrices as `nan_rows` (the control coefficients of a species at 0 are NaN).
+/// A saved steady state, its numbers read as in `nan_rows`: a species at 0 has NaN control coefficients, a rule can divide by 0.
 fn nan_steady<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SteadyState, D::Error> {
     use serde::de::Error;
     let mut v = serde_json::Value::deserialize(d)?;
     let mut take = |k: &str| nan_rows(std::mem::replace(&mut v[k]["values"], json!([]))).map_err(D::Error::custom);
     let m = [take("jacobian")?, take("concentrationControl")?, take("fluxControl")?, take("elasticities")?];
+    let number = |v: &mut serde_json::Value| std::mem::replace(v, json!(0)).as_f64().unwrap_or(f64::NAN);
+    let value = number(&mut v["value"]);
+    let concentrations: Vec<f64> = v["concentrations"].as_array_mut().into_iter().flatten().map(|c| number(&mut c["value"])).collect();
+    let eigen_values: Vec<_> = v["eigenValues"].as_array_mut().into_iter().flatten().map(|e| (number(&mut e[0]), number(&mut e[1]))).collect();
     let mut s: SteadyState = serde_json::from_value(v).map_err(D::Error::custom)?;
+    (s.value, s.eigen_values) = (value, eigen_values);
+    for (c, x) in s.concentrations.iter_mut().zip(concentrations) { c.value = x; }
     [s.jacobian.values, s.concentration_control.values, s.flux_control.values, s.elasticities.values] = m;
     Ok(s)
 }

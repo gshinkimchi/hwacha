@@ -1,6 +1,6 @@
 //! Calibrate's lower-left panel (FMX 6.3, 6.4): the parameter grid, the optimizer settings and Run.
 //! The optimizer and Run are pinned at the bottom; the grid scrolls above them.
-use super::{Calibrate, Param, f, muted, named, parse_num, s};
+use super::{Calibrate, Param, exact, f, muted, named, parse_num, s};
 use crate::workspaces::{AppCtx, num};
 use egui::{RichText, Role};
 use elegance::{Accent, Badge, BadgeTone, Button, ButtonSize, Callout, CalloutTone, Checkbox, Select, TextInput, Theme};
@@ -27,7 +27,7 @@ impl Param {
     fn clamp(&mut self) -> bool {
         let (Some(v), Some(lo), Some(hi)) = (parse_num(&self.value), parse_num(&self.lower), parse_num(&self.upper)) else { return false };
         if !self.fit || lo >= hi || (lo..=hi).contains(&v) { return false; }
-        self.value = num(v.clamp(lo, hi));
+        self.value = exact(v.clamp(lo, hi));
         true
     }
 }
@@ -49,7 +49,7 @@ fn header(c: &mut Calibrate, ui: &mut egui::Ui, ctx: &mut AppCtx) {
         if ui.add(Button::new("Reset parameters").outline().enabled(ran.is_some()).disabled_reason(ran.is_none().then_some("No fit yet")))
             .on_hover_text("Restores the start values the last fit began from").clicked() {
             for q in ran.into_iter().flatten() {
-                if let Some(p) = c.params.iter_mut().find(|p| p.id == s(&q["id"])) { p.value = num(f(&q["value"])); }
+                if let Some(p) = c.params.iter_mut().find(|p| p.id == s(&q["id"])) { p.value = exact(f(&q["value"])); }
             }
         }
         let can = !c.suggested.is_empty();

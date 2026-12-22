@@ -544,6 +544,14 @@ fn bad_arguments_are_errors() {
         let (err, msg) = m.tool(id, "parameter_scan", args);
         assert!(err && msg.as_str().unwrap().contains(says), "{msg}");
     }
+    // a proposal from a fit holds what the fit used: the estimate and the value that was fixed
+    let time: Vec<f64> = (0..6).map(f64::from).collect();
+    let data: Vec<f64> = time.iter().map(|t| 10.0 * 0.4 / 0.3 * (1.0 - (-0.3 * t).exp())).collect();
+    let fit = m.ok(24, "run_local_fit", json!({"problem": {"experiments": [{"id": "e", "time": time, "observables": {"y": {"expr": "[S1]", "values": data}}}],
+        "parameters": [{"id": "k1", "value": 0.5, "lower": 0.01, "upper": 10, "scale": "log10"}, {"id": "k2", "value": 0.3, "fit": false}]}}));
+    let proposed = m.ok(25, "propose_parameter_update", json!({}));
+    assert_eq!(proposed["antimony"], fit["antimony"], "{proposed}");
+    assert!(proposed["antimony"].as_str().unwrap().contains("k2 = 0.3"), "{proposed}");
     // the model's values, not where the last run ended
     assert_eq!(m.ok(22, "inspect_model", json!({}))["floatingSpecies"]["S1"], 0.0);
     let _ = std::fs::remove_dir_all(root);

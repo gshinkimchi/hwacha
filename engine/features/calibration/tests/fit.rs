@@ -882,4 +882,5 @@ fn fitted_text_keeps_the_fixed_values() {
     assert!((k1 - 0.8).abs() < 1e-3, "{k1}");
     let text = r["antimony"].as_str().unwrap();
     assert!(text.contains("k2 = 0.25") && text.contains("k3 = 7\n") && !text.contains("k1 = 0.6"), "{text}");
+    assert_eq!(r["modelValues"], json!({"k1": k1, "k2": 0.25}));
 }

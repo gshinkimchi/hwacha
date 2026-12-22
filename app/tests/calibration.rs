@@ -963,3 +963,34 @@ fn dose_swept_param_note() {
     let id = problem(&h)["experiments"][0]["id"].as_str().unwrap().to_string();
     assert!(h.query_by_label(&format!("k1 is the swept quantity of {id}; it is not fitted")).is_some());
 }
+
+/// A model edit reaches the parameter rows that still read as suggested; a typed value and the ticks stay. Values are not
+/// rounded: a parameter that is not fitted keeps every digit in the fitted model.
+#[test]
+fn rows_follow_the_model() {
+    let mut h = pasted(false, "follow");
+    let model = |k3: &str| ANT.replace("k2 = 0.1;", &format!("k2 = 0.1; k3 = {k3}; k4 = 1.23456789;"));
+    h.state_mut().set_editor_text(&model("0.25"));
+    steps_until(&mut h, "k3 in the table", |h| h.query_by_label("k3 start").is_some());
+    commit(&mut h, "k2 start", "0.15");
+    for k in ["fit k3", "fit k4"] {
+        h.get_by_label(k).scroll_to_me();
+        h.run_steps(5);
+        h.get_by_label(k).click();
+        h.run_steps(3);
+    }
+    h.state_mut().set_editor_text(&model("0.000123456"));
+    steps_until(&mut h, "k3 from the edited model", |h| param(h, "k3")["value"] == 0.000123456);
+    assert_eq!((&param(&h, "k3")["fit"], &param(&h, "k2")["value"]), (&Value::from(false), &Value::from(0.15)));
+    assert_eq!(param(&h, "k4")["value"], 1.23456789);
+    run_fit(&mut h);
+    h.get_by_label("Apply to model…").click();
+    h.run_steps(5);
+    h.get_by_label("Apply to model").click();
+    h.run_steps(5);
+    let text = h.state().editor_text().to_string();
+    assert!(text.contains("k3 = 0.000123456;") && text.contains("k4 = 1.23456789;") && !text.contains("k1 = 0.3;"), "{text}");
+    // a parameter that left the model leaves the table
+    h.state_mut().set_editor_text(ANT);
+    steps_until(&mut h, "k3 gone", |h| h.query_by_label("k3 start").is_none());
+}

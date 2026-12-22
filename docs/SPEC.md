@@ -17,7 +17,7 @@ Shortcuts (⌘ is Ctrl on Windows and Linux): ⌘↵ runs the current panel (als
 
 ## Projects
 
-With no project open, **My Projects** lists your projects to open, rename or delete. A project is saved about once a second after a change. It keeps the model text, time course and scan settings, the plotted variables and X axis, the sliders and the run history. The Pathway, Calibrate, Validate, Bifurcation and Assistant tabs are not saved with it.
+With no project open, **My Projects** lists your projects to open, rename or delete. A project is saved about once a second after a change. It keeps the model text, time course and scan settings, the plotted variables and X axis, the sliders and the run history. It also keeps the Calibrate tab (the data, the parameters and the last fit) and the Analyze settings. The Pathway, Validate, Bifurcation and Assistant tabs are not saved with it.
 
 **Import File** reads Antimony or SBML. SBML is converted to Antimony; a Layout and Render drawing in it is kept for the Pathway tab. **Open from BioModels** searches BioModels by name, author or number and opens the model as a new project. It needs an internet connection.
 
@@ -70,4 +70,4 @@ The **Skill router** recommends skills for each message. Layla runs on your comp
 
 ## Outside AI tools
 
-`hwacha mcp` serves the engine to an outside AI client over stdio. It does not drive the open window. See [MCP.md](MCP.md).
+`hwacha mcp` serves the engine to an outside AI client over stdio. Its `app_*` tools work in the open Hwacha window. See [MCP.md](MCP.md).

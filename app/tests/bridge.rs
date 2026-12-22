@@ -89,6 +89,10 @@ fn sim_time_course_plots() {
     assert!(result["rows"].as_array().unwrap().len() <= 2000);
     assert_eq!(result["downsampled"], true);
     assert!(!window.harness.state().plotted().is_empty());
+    // an unknown variable is an error that changes nothing: the next run still works
+    let error = window.call("sim.timeCourse", json!({"selections": ["u", "nope"]})).unwrap_err();
+    assert!(error.contains("nope"), "{error}");
+    assert!(window.invoke("sim.timeCourse", json!({}))["columns"].as_array().unwrap().contains(&json!("u")));
 }
 
 #[test]

@@ -10,6 +10,7 @@ pub(super) enum Pending {
     Parse(String, Job),
     Mapping(String),
     Parameters(Value),
+    Run(Value),
     Script(Job),
     Fit,
 }
@@ -144,6 +145,10 @@ impl Calibrate {
                 } else {
                     self.bridge_parameters(args).map(Some)
                 }
+            }
+            "run" if self.suggest.is_some() => {
+                self.bridge_pending = Pending::Run(args.clone());
+                Ok(None)
             }
             "run" => {
                 if self.stat.is_some() {
@@ -339,6 +344,15 @@ impl Calibrate {
                     Some(self.bridge_parameters(args))
                 } else {
                     None
+                }
+            }
+            Pending::Run(args) => {
+                if self.suggest.is_some() {
+                    None
+                } else {
+                    let started = self.bridge_begin(ctx, "run", args);
+                    pending = std::mem::take(&mut self.bridge_pending);
+                    started.transpose()
                 }
             }
             Pending::Fit => self.bridge_reports.take(progress).map(|result| {

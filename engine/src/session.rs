@@ -564,6 +564,8 @@ pub fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>), Erro
     // reset() keeps the parameters that an event changed on the way
     let rules = assignment_rule_ids(rr);
     let parameters = rr.global_parameter_ids().into_iter().filter(|p| !rules.contains(p)).map(|p| Ok((rr.get_value(&p)?, p))).collect::<Result<Vec<_>, Error>>()?;
+    // a change far below the integrator's absolute tolerance is noise: a state that settles at 0 never stops changing
+    let noise = 1e-3 * rr.integrator().num("absolute_tolerance");
     let (mut before, mut why) = (vec![], String::new());
     for end in [1e2, 1e3, 1e4, 1e5, 1e6] {
         for (v, p) in &parameters { rr.set_value(p, *v)?; }
@@ -577,16 +579,16 @@ pub fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>), Erro
         let (x, rate) = state.split_at(names.len());
         let top = x.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
         let scale = |i: usize| x[i].abs() + 1e-9 * top;
-        let near = |y: &[f64], tol: f64| y.len() == x.len() && x.iter().zip(y).enumerate().all(|(i, (a, b))| (a - b).abs() <= tol * scale(i));
+        let near = |y: &[f64], tol: f64, floor: f64| y.len() == x.len() && x.iter().zip(y).enumerate().all(|(i, (a, b))| (a - b).abs() <= tol * scale(i) + floor);
         // a singular Jacobian has a continuum of steady states: only the one that the model runs into is the answer
         if let (true, Ok(value)) = (solves, rr.steady_state()) {
             let y = sel[..names.len()].iter().map(|s| rr.get_value(s)).collect::<Result<Vec<f64>, _>>()?;
-            if near(&y, 1e-3) { return Ok((value, None)); }
+            if near(&y, 1e-3, 0.0) { return Ok((value, None)); }
         }
-        let same = near(&before, 1e-6);
-        let drift = |i: usize| rate[i].abs() * end / scale(i).max(f64::MIN_POSITIVE);
+        let same = near(&before, 1e-6, noise);
+        let drift = |i: usize| rate[i].abs() * end / (1e-6 * scale(i) + noise);
         let Some(i) = (0..x.len()).max_by(|a, b| drift(*a).total_cmp(&drift(*b))) else { break };
-        if end == 1e6 && same && drift(i) <= 1e-6 {
+        if end == 1e6 && same && drift(i) <= 1.0 {
             return Ok((rate.iter().map(|r| r * r).sum::<f64>().sqrt(), Some(end)));
         }
         why = format!("at t = {end:e}, {} still changes by {:.3e} per unit of time", names[i], rate[i]);

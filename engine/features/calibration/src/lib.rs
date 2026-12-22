@@ -565,6 +565,7 @@ fn h_fit(ctx: &Ctx, payload: &Value) -> Result<Value, Error> {
     let est: Vec<(String, f64)> = res["parameters"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["estimate"].as_f64().unwrap()))
         .filter(|(id, _)| mids.contains_key(id)).chain(fixed).collect(); // condition parameters are not model values
     res["antimony"] = json!(hwacha_pathway::set_values(&src, &est)?.0);
+    res["modelValues"] = json!(est.into_iter().collect::<std::collections::BTreeMap<_, _>>()); // what the fitted text sets
     Ok(res)
 }
 

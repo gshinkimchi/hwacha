@@ -131,7 +131,9 @@ A changes into B at the rate `k1*A`. B changes into C at the rate `k2*B`. The in
 
 Hwacha saves a project automatically, approximately one second after a change. A project contains the model, the simulation settings, the scan settings, the plotted variables, the sliders and the run history. The project is a JSON file in your user data folder. On macOS, this folder is `~/Library/Application Support/Hwacha/projects`.
 
-The project does not include the Pathway, Calibrate, Validate and Bifurcation tabs. Hwacha saves the assistant chats separately, in the `chats` folder of the same data folder.
+The project also contains the Calibrate tab with your measured data, the parameters and the last fit. If you share the project file, you share that data.
+
+The project does not include the Pathway, Validate and Bifurcation tabs. Hwacha saves the assistant chats separately, in the `chats` folder of the same data folder.
 
 ## Build from source
 
