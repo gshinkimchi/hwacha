@@ -28,8 +28,13 @@ fn same(a: &Value, b: &Value, tol: f64, path: &str, diffs: &mut Vec<String>) {
 
 #[test]
 fn parity_with_python() {
-    // one deliberate wording change: there is no server any more
-    let gold: Value = serde_json::from_str(&include_str!("golden/python.json").replace("the server is not told", "the checker is not told")).unwrap();
+    // two deliberate wording changes: there is no server any more, and reversible reactions are followed both ways
+    let mut gold: Value = serde_json::from_str(&include_str!("golden/python.json").replace("the server is not told", "the checker is not told")
+        .replace("only follows reactants to products;", "only follows reactants to products (and back, where the rate can be negative);")).unwrap();
+    // and one of content: J5: A -> B runs at -kn, so "A can only deplete" and "B can only accumulate" were wrong
+    let mixed = &mut gold["structure"]["mixed"]["report"];
+    mixed["findings"].as_array_mut().unwrap().retain(|f| f["severity"] == "error" || (f["where"] != "species A" && f["where"] != "species B"));
+    mixed["summary"] = json!(mixed["summary"].as_str().unwrap().replace("6 warnings, 8 notes", "5 warnings, 7 notes"));
     let mut failed = vec![];
     for (tool, tol) in [("ratelaws", 1e-9), ("structure", 1e-4)] {
         for (name, case) in gold[tool].as_object().unwrap() {

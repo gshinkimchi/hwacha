@@ -817,6 +817,8 @@ fn data_files_from_spreadsheets() {
     assert_eq!(rows("time\tS1\n0\t10,5\n1\t7,25\n"), want, "tabs and decimal commas");
     assert_eq!(rows("time;S1\n0,0;10,5\n1,0;7,25\n"), want, "more decimal commas than semicolons");
     assert_eq!(rows("time;S1\n0;10,5 ± 0,3\n1;7,25 ± 0,2\n"), want, "errors with decimal commas");
+    let r = parse_data(&ctx, &json!({"text": "time;S1\n0;10,5 ± 0,3\n"})).unwrap();
+    assert_eq!(hwacha_calibration::data::cell(r["cells"][0][1].as_str().unwrap()), Ok(Some((10.5, Some(0.3)))), "the error stays readable");
     assert_eq!(rows("sep=;\r\ntime;S1\r\n0;10,5\r\n1;7,25\r\n"), want, "Excel's sep line");
     assert_eq!(rows("time,\"S1\"\n0,10.5\n1,7.25\n"), want);
     assert_eq!(rows("time,\"S1; total\"\n0,1\n").0, json!(["time", "S1; total"]));

@@ -72,3 +72,21 @@ fn a_conserved_moiety_is_not_stiff() {
     let stiff = |m: &str| call("val.structure.run", m, json!({}))["findings"].to_string().contains("Stiff");
     assert!(!stiff(m) && stiff(&format!("{m}; J6: X -> ; X; X = 1")));
 }
+
+/// A reversible reaction also makes its reactants, and a species set by a rule is not constant.
+#[test]
+fn reversible_reactions_and_rule_species() {
+    let messages = |src: &str| call("val.structure.run", src, json!({}))["findings"].as_array().unwrap().iter()
+        .map(|f| f["message"].as_str().unwrap().to_string()).filter(|m| !m.contains("zero flux")).collect::<Vec<_>>();
+    let rest = "k1 = 1; k2 = 1; A = 0; B = 0; C = 5";
+    assert_eq!(messages(&format!("J1: A -> B; k1*A - k2*B; J2: B -> C; k1*B - k2*C; {rest}")), Vec::<String>::new());
+    assert_eq!(messages(&format!("J1: $A -> B; k1*A - k2*B; J2: B -> C; k1*B - k2*C; {rest}")), Vec::<String>::new());
+    // the same without the way back
+    let m = messages(&format!("J1: A -> B; k1*A; J2: B -> C; k2*B; {rest}"));
+    assert!(m.contains(&"Reaction J2 can never fire: a reactant is unreachable.".into()) && m.iter().any(|m| m.starts_with("C is produced but never")), "{m:?}");
+    let m = messages(&format!("species T; T := A + C; J1: A -> C; k1*A - k2*C; J2: B -> A; k1*B - k2*A; {rest}"));
+    assert_eq!(m, Vec::<String>::new());
+    // looking for the way back leaves the boundary species as they were: there is a flux
+    let r = call("val.structure.run", "J1: $X -> S; k*X; J2: S -> ; S; X = 5; S = 0; k = 1", json!({}));
+    assert_eq!(r["findings"], json!([]), "{r}");
+}

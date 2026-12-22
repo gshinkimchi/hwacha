@@ -353,7 +353,8 @@ pub fn parse_data(_: &Ctx, payload: &Value) -> Result<Value, Error> {
         }
     }
     // raw text of every body cell, and each unreadable cell in a column that also holds numbers
-    let cells: Vec<Vec<String>> = body.iter().map(|r| r.iter().map(|v| match v { Value::Null => String::new(), Value::String(s) => s.clone(), o => py_str(o) }).collect()).collect();
+    let cells: Vec<Vec<String>> = body.iter().map(|r| r.iter().map(|v| match v { Value::Null => String::new(), Value::String(s) if decimal_comma && matches!(cell(&s.replace(',', ".")), Ok(Some((_, Some(_))))) => s.replace(',', "."), // `10,5 ± 0,3`: its reader keeps the error
+        Value::String(s) => s.clone(), o => py_str(o) }).collect()).collect();
     let mut errors: Vec<Value> = vec![];
     let has_num: Vec<bool> = (0..width).map(|j| rows.iter().any(|r| matches!(r[j], Cell::Num(_)))).collect();
     for (i, r) in rows.iter().enumerate() {
