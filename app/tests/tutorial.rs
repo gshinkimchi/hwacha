@@ -602,6 +602,8 @@ fn tutorial() {
 
     // 7. Export, BioModels, theme
     t.chapter("Export, BioModels, theme");
+    t.say("Back to the decay model for the last part");
+    t.paste_model(DECAY);
     t.toolbar("Time Course"); // brings back the time-course panel and the Plotting tab
     t.click_contains("Simulate");
     t.settle(0.6);
