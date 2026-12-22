@@ -148,12 +148,12 @@ fn checks(rr: &mut RoadRunner, out: &mut Vec<Value>, t_end: f64) -> Result<Strin
     // flux at steady state, or after a long run if the solver fails (common, e.g. depleting species)
     let t_long = 10.0 * t_end;
     rr.reset_all()?;
-    let where_from = match rr.steady_state() {
+    let where_from = match hwacha_engine::find_steady_state(rr) {
         Ok(_) => "steady state".to_string(),
         Err(e) => {
             rr.reset_all()?;
             simulate(rr, t_long)?;
-            out.push(finding("info", format!("Steady-state solver failed, flux read at t={} instead.", g(t_long, 6)), None, json!({"error": e})));
+            out.push(finding("info", format!("Steady-state solver failed, flux read at t={} instead.", g(t_long, 6)), None, json!({"error": e.message})));
             format!("t={} (no steady state found)", g(t_long, 6))
         }
     };

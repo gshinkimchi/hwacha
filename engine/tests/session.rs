@@ -374,6 +374,15 @@ fn steady_state_after_events_and_far_from_the_start() {
     for never in ["-> S; 1 + sin(time)\nS -> ; S\nS = 0", "-> S; 1\nS = 0; at time > 5: S = 0"] {
         assert!(steady(never).unwrap_err().message.contains("No steady state"), "{never}");
     }
+    // only rate rules: an oscillator has none, a decay to 2 has one
+    assert!(steady("x = 1; y = 0; x' = y; y' = -x").unwrap_err().message.contains("No steady state"));
+    let decay = steady("x = 1; x' = 2 - x").unwrap();
+    assert!(decay.concentrations.len() == 1 && (decay.concentrations[0].value - 2.0).abs() < 1e-6, "{:?}", decay.concentrations);
+    // the solver lands on X = 0, which the model leaves
+    let logistic = steady("X -> 2 X; X*(1 - X); X = 0.1").unwrap();
+    let unstable = logistic.notes.iter().any(|n| n.contains("unstable"));
+    assert_eq!(unstable, logistic.concentrations[0].value.abs() < 0.5, "{logistic:?}");
+    assert!(steady("A -> B; k*A - k*B; k = 1; A = 3; B = 0").unwrap().notes.iter().all(|n| !n.contains("unstable")));
 }
 
 #[test]

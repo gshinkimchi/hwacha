@@ -163,7 +163,18 @@ fn read_delimited(text: &str, fmt: Option<&str>, notes: &mut Vec<String>) -> (Ve
         None => ['\t', ';'].into_iter().filter(|&d| lines_with(d) > 0 && lines_with(d) >= lines_with(',')).max_by_key(|&d| (lines_with(d), d == '\t')).unwrap_or(','),
     };
     notes.push(format!("Delimiter: {}.", match delim { '\t' => "tab", ';' => "semicolon", _ => "comma" }));
-    (csv_rows(body, delim).into_iter().map(|r| r.into_iter().map(Value::String).collect()).collect(), delim != ',')
+    let mut rows = csv_rows(body, delim);
+    // `# time,S1` above numbers (numpy.savetxt): the last comment names the columns
+    let number = |c: &String| c.replace(',', ".").trim().parse::<f64>().is_ok();
+    if let Some(first) = rows.iter().find(|r| r.iter().any(|c| !c.trim().is_empty())).filter(|r| r.len() > 1 && r.iter().all(number)) {
+        let above = lines.iter().take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('#')).filter(|l| !l.trim().is_empty()).last();
+        let names = above.and_then(|l| csv_rows(l.trim_start().trim_start_matches('#').trim(), delim).into_iter().next());
+        if let Some(names) = names.filter(|n| n.len() == first.len() && !n.iter().any(number)) {
+            notes.push("Column names read from the comment line above the data.".into());
+            rows.insert(0, names);
+        }
+    }
+    (rows.into_iter().map(|r| r.into_iter().map(Value::String).collect()).collect(), delim != ',')
 }
 
 fn read_json(text: &str, notes: &mut Vec<String>) -> Result<Vec<Vec<Value>>, Error> {

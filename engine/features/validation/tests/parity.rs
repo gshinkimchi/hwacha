@@ -35,6 +35,12 @@ fn parity_with_python() {
     let mixed = &mut gold["structure"]["mixed"]["report"];
     mixed["findings"].as_array_mut().unwrap().retain(|f| f["severity"] == "error" || (f["where"] != "species A" && f["where"] != "species B"));
     mixed["summary"] = json!(mixed["summary"].as_str().unwrap().replace("6 warnings, 8 notes", "5 warnings, 7 notes"));
+    // the search for a steady state goes further than the solver, and says what still changes
+    for f in mixed["findings"].as_array_mut().unwrap() {
+        if f["evidence"]["error"].is_string() {
+            f["evidence"]["error"] = json!("No steady state found: at t = 1e6, B still changes by -1.000e0 per unit of time. The model may not have one.");
+        }
+    }
     let mut failed = vec![];
     for (tool, tol) in [("ratelaws", 1e-9), ("structure", 1e-4)] {
         for (name, case) in gold[tool].as_object().unwrap() {

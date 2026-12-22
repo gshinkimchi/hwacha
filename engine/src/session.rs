@@ -507,7 +507,12 @@ impl Session {
         let jacobian = if nf > 0 { named(rr.full_jacobian()?) } else { NamedMatrix::default() };
         let mut notes = vec![];
         if let Some(t) = settled {
-            notes.push(format!("The model has events or time in its rates, so no solver applies. This is the state it settled into by t = {t:e}."));
+            notes.push(format!("No solver applies to this model (events, time in its rates, or only rate rules). This is the state it settled into by t = {t:e}."));
+        }
+        // rounding noise of a conserved moiety's zero eigenvalue is not growth
+        let top = eigen_values.iter().fold(0.0f64, |m, e| m.max(e.0.hypot(e.1)));
+        if eigen_values.iter().any(|e| e.0 > 1e-8 * top) {
+            notes.push("This steady state is unstable (an eigenvalue has a positive real part): a simulation moves away from it.".into());
         }
         // a singular Jacobian (or events) has no control coefficients: the concentrations still stand
         let (concentration_control, flux_control) = if !mca { Default::default() } else {
@@ -521,6 +526,7 @@ impl Session {
         let sp = species(rr);
         let mut keys: Vec<(String, String)> = sp.iter().map(|s| (s.clone(), format!("[{s}]"))).collect();
         keys.extend(rule_species(rr).into_iter().filter(|s| !sp.contains(s)).map(|s| (s.clone(), s)));
+        for id in rr.rate_rule_ids() { if !keys.iter().any(|(k, _)| *k == id) { keys.push((id.clone(), id)); } }
         let concentrations = keys.into_iter().map(|(name, k)| Ok(Named { name, value: rr.get_value(&k)? })).collect::<Result<_, Error>>()?;
         Ok(SteadyState { value, notes, concentrations, eigen_values, jacobian, concentration_control, flux_control, elasticities })
     }
@@ -548,9 +554,11 @@ impl Session {
 /// The steady state from the initial state: (|d[S]/dt| there, the time it took to settle when only that shows it).
 /// Where the solver finds none, the model is followed in time and the solver starts again from there. A model with events
 /// or time in its rates has no solver: it is steady when its state at t = 1e5 and 1e6 is the same and hardly changes.
-pub(crate) fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>), Error> {
-    if let Ok(value) = rr.steady_state() { return Ok((value, None)); }
+pub fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>), Error> {
     let (species, rules) = (rr.floating_ids(), rr.rate_rule_ids());
+    // without floating species the solver has nothing to solve and accepts any state of the rate rules
+    let solves = !species.is_empty() || rules.is_empty();
+    if solves { if let Ok(value) = rr.steady_state() { return Ok((value, None)); } }
     let names: Vec<String> = species.iter().chain(rules.iter().filter(|r| !species.contains(r))).cloned().collect();
     let sel: Vec<String> = selectors(rr, &names).into_iter().chain(selectors(rr, &names.iter().map(|n| format!("{n}'")).collect::<Vec<_>>())).collect();
     // reset() keeps the parameters that an event changed on the way
@@ -571,7 +579,7 @@ pub(crate) fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>
         let scale = |i: usize| x[i].abs() + 1e-9 * top;
         let near = |y: &[f64], tol: f64| y.len() == x.len() && x.iter().zip(y).enumerate().all(|(i, (a, b))| (a - b).abs() <= tol * scale(i));
         // a singular Jacobian has a continuum of steady states: only the one that the model runs into is the answer
-        if let Ok(value) = rr.steady_state() {
+        if let (true, Ok(value)) = (solves, rr.steady_state()) {
             let y = sel[..names.len()].iter().map(|s| rr.get_value(s)).collect::<Result<Vec<f64>, _>>()?;
             if near(&y, 1e-3) { return Ok((value, None)); }
         }
@@ -579,7 +587,7 @@ pub(crate) fn find_steady_state(rr: &mut RoadRunner) -> Result<(f64, Option<f64>
         let drift = |i: usize| rate[i].abs() * end / scale(i).max(f64::MIN_POSITIVE);
         let Some(i) = (0..x.len()).max_by(|a, b| drift(*a).total_cmp(&drift(*b))) else { break };
         if end == 1e6 && same && drift(i) <= 1e-6 {
-            return Ok((rate[..species.len()].iter().map(|r| r * r).sum::<f64>().sqrt(), Some(end)));
+            return Ok((rate.iter().map(|r| r * r).sum::<f64>().sqrt(), Some(end)));
         }
         why = format!("at t = {end:e}, {} still changes by {:.3e} per unit of time", names[i], rate[i]);
         before = x.to_vec();
