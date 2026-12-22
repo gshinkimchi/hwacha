@@ -304,17 +304,9 @@ fn concentration_unit(sbml: &str) -> Option<String> {
     }
 }
 
-/// Variables of <assignmentRule variable="..."> in the model's SBML (tellurium_nitro reads them the same way).
+/// The ids that the model's assignment rules set.
 pub fn assignment_rule_ids(rr: &RoadRunner) -> Vec<String> {
-    let sbml = rr.get_sbml().unwrap_or_default();
-    sbml.split('<').skip(1).filter_map(|tag| {
-        let tag = &tag[..tag.find('>')?];
-        let name = tag.split(|c: char| c.is_whitespace() || c == '/').next()?;
-        if name.rsplit(':').next() != Some("assignmentRule") { return None; }
-        let i = tag.find(" variable")? + " variable".len();
-        let v = tag[i..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
-        Some(v[..v.find('"')?].to_string())
-    }).collect()
+    rr.get_sbml().and_then(|sbml| roadrunner_nitro::sbml::edit::get_assignment_rule_ids(&sbml)).unwrap_or_default()
 }
 
 /// Species set by assignment rules: roadrunner lists them neither as floating nor boundary.
