@@ -630,9 +630,9 @@ fn server_ends_with_its_client() {
     let root = std::env::temp_dir().join(format!("hwacha-mcp-orphan-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let call = |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
-    let endless = json!({"stochastic": true, "end": 1000000, "points": 2}); // 1e15 events
-    std::fs::write(root.join("calls"), format!("{}\n{}\n", call(1, "load_model", json!({"antimony": "-> S; k; k = 1e9; S = 0"})), call(2, "simulate", endless))).unwrap();
-    let out = Command::new("sh").args(["-c", "\"$0\" mcp --root . < calls > replies 2> log & echo $!; sleep 1; kill -0 $! && echo running", env!("CARGO_BIN_EXE_hwacha")])
+    let long = json!({"parameter": "init([Glucose])", "start": 1, "stop": 2, "steps": 1000, "mode": "time_course", "points": 20000, "end": 500}); // over 25 s
+    std::fs::write(root.join("calls"), format!("{}\n{}\n", call(1, "load_example", json!({"name": "Jana Wolf Glycolytic Model"})), call(2, "parameter_scan", long))).unwrap();
+    let out = Command::new("sh").args(["-c", "\"$0\" mcp --root . < calls > replies 2> log & echo $!; until [ -s replies ]; do sleep 0.1; done; sleep 0.5; kill -0 $! && echo running", env!("CARGO_BIN_EXE_hwacha")])
         .current_dir(&root).env("HWACHA_DATA", root.join("data")).env("HWACHA_BRIDGE_DIR", root.join("bridge")).output().unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     let (pid, state) = out.trim().split_once('\n').expect("the run must outlast its client");

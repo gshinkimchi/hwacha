@@ -48,13 +48,13 @@ struct Server {
 }
 
 pub fn serve(root: PathBuf, safe: bool) {
+    let parent = parent_id();
     let root = root.canonicalize().unwrap_or(root);
     let reg = hwacha::registry::build();
     let mut tools = tools(&reg);
     if safe { tools.retain(|t| !unsafe_tool(&t.name)); }
     let mut s = Server { reg: Arc::new(reg), root, safe, session: Arc::default(), tools: Arc::new(tools), running: Arc::default(), fits: Arc::default(),
                          protocol: Arc::new(Mutex::new(PROTOCOL.into())) };
-    let parent = parent_id();
     eprintln!("[hwacha mcp] root={} tools={}", s.root.display(), s.tools.len());
     let mut threads = vec![];
     for line in std::io::stdin().lock().split(b'\n') { // bytes: a line that is not UTF-8 is a parse error, not the end
