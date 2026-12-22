@@ -4,17 +4,17 @@
 
 [![Hwacha tutorial: a silent walk through every feature](docs/media/hwacha-tutorial-poster.png)](docs/media/hwacha-tutorial.mp4)
 
-The video has captions and no sound. Its length is approximately 3.2 minutes. To see the video, click the picture or open [`hwacha-tutorial.mp4`](docs/media/hwacha-tutorial.mp4). The video shows these items:
+The video has captions and no sound. Its length is approximately 3.6 minutes. To see the video, click the picture or open [`hwacha-tutorial.mp4`](docs/media/hwacha-tutorial.mp4). The video shows these items:
 
 - Projects, the toolbar, the examples and the editor
 - The time course and its plot, the Y Axis selections, the plot style, Reset and the sliders
 - PDF and PNG export
 - Steady state, parameter scan and history
 - Text View with its Python script, and the 3D view
-- The Stochastic tab, Bifurcation, Calibrate, Validate and Pathway
+- The Stochastic tab, Bifurcation, Calibrate, Validate, Analyze, Annotate and Pathway
 - Model export, BioModels, the themes and the assistant
 
-A test makes the video. The test operates the real app window with a pointer that moves, and the app draws each frame headless. The assistant scene uses a fake endpoint on your computer. Thus, no data goes through the network.
+A test makes the video. The test operates the real app window with a pointer that moves, and the app draws each frame headless. The assistant scene shows a prepared reply from a test server on your computer. Thus, it is not the output of a real AI model, and no data goes through the network.
 
 To make the video again, use these commands:
 
@@ -35,12 +35,14 @@ Hwacha uses the layout of [Iridium](https://github.com/sys-bio/IridiumSimulator)
 
 - **Models.** Write Antimony in the editor, or import SBML or Antimony with **File > Import File**. To find a published model in BioModels and open it as a new project, use **File > Open from BioModels**. The app contains 30 example models.
 - **Time course.** This is a deterministic simulation. **Reset** runs the simulation one time from the initial conditions. The **Stochastic** tab runs the Gillespie method with a seed. It does one run, or an ensemble with its mean and sd.
-- **Steady state.** Hwacha calculates concentrations, eigenvalues, the Jacobian and elasticities. It also calculates flux control coefficients and concentration control coefficients.
+- **Steady state.** Hwacha calculates concentrations, eigenvalues, the Jacobian and elasticities. It also calculates flux control coefficients and concentration control coefficients. If the solver finds no steady state, Hwacha simulates the model until it settles, and a note tells you this.
 - **Parameter scan.** Change one value through a linear range, a log range or a list. The results are time courses or steady states.
 - **Plots.** Hwacha has 2D plots, a table view and a 3D view. The sliders change parameters and initial values, and then the simulation runs again. The SBML, SED-ML, COMBINE archive and Python exports use the slider values. The Antimony export is the model text and does not include them. **History** restores earlier runs.
 - **Calibrate.** Fit parameters to CSV, TSV or JSON data, or to a PEtab problem. The local, multistart and global methods run on the fitting core of the engine. Refer to [docs/CALIBRATION.md](docs/CALIBRATION.md).
 - **Validate.** There are three checks: ModelMRI (residual patterns), rate law checks and structural checks.
 - **Bifurcation.** [bifurcata-rs](https://github.com/sys-bio/bifurcata-rs) does equilibrium continuation. Hwacha uses the copy that ships with the engine. It finds folds, branch points and Hopf points.
+- **Analyze.** The interaction map shows which species activates or inhibits which species, and it lists the feedback loops. The frequency response (Bode plot) shows the gain and the phase from a parameter to a species.
+- **Annotate.** Hwacha suggests database terms for the molecules, reactions and compartments. You accept or reject each term. The accepted terms go into the model text and the SBML export.
 - **Pathway.** [PathwayDesigner](https://github.com/sys-bio/PathwayDesigner-rs) runs in its own tab. Diagram edits go to the model only after you click **Apply to model**. Hwacha shows the edits as a diff for your review.
 - **Export.** Hwacha exports these items:
   - The model as Antimony or SBML. The SBML file includes the diagram as SBML Layout and Render.
