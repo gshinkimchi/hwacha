@@ -81,7 +81,7 @@ Problem (sent by UI, also the JSON export format):
 - `calib.fit` {problem} → progress {iter, best, evals, start?} → result:
   `{status:"converged"|"maxiter"|"failed"|"cancelled", message, parameters:[{id,estimate,initial,se|null,ci95:[lo,hi]|null,identifiable|null,atBound}],
     cost, rmse, aic, aicc?, bic, nEvals, nFailures, runtimeSec, conditionNumber, starts:[{cost,status}],
-    trajectories:{expId:{time:[...], obsId:[...]}} (dose experiments: {dose:[200 doses over the data's range, log-spaced when the lowest dose > 0 and the range spans ≥ 100x, else linear], obsId:[steady states]}), residuals:{expId:{obsId:[...]}}, antimony:"<model with estimates>",
+    trajectories:{expId:{time:[...], obsId:[...]}} (dose experiments: {dose:[200 doses over the data's range, log-spaced when the lowest dose > 0 and the range spans ≥ 100x, else linear], obsId:[steady states]}), residuals:{expId:{obsId:[...]}}, antimony:"<model with estimates>", modelValues:{id:value} (what that text sets: the estimates, and the fixed values that differ from the model),
     sigma?:{expId:{obsId:σ}} (estimated sigmas), noise?:"how sigma was obtained", derivatives?:"sensitivities",
     noiseScale?:number (the scale above), share?:{expId:percent} (each experiment's weighted SSR / total × 100, relative residuals divided by the noise scale first so every experiment is on the same footing), objective:"sse"|"wlsq"|"gauss_nll" (what the weights
     amount to: relative weights, only imported sds, or an estimated sigma); cost is the weighted SSR, or the nllh for gauss_nll,
